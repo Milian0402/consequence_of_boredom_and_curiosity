@@ -71,9 +71,32 @@ def reference(dgemm, a, b):
     return ref
 
 
+def long_inputs(writer, methods, dgemm):
+    """Check the six server products outside the timing harness depth range."""
+    k = 500_000
+    ok = True
+    for n in (1, 2, 4):
+        for m in (512, 1024):
+            rng = np.random.Generator(np.random.PCG64(SEED + m + 7 * n + 31 * k))
+            # The larger A is about 1.91 GiB. Convert only a block of
+            # rows at a time for the double-precision reference.
+            a = rng.random((m, k), dtype=np.float32)
+            b = rng.random((k, n), dtype=np.float32)
+            a -= .5
+            b -= .5
+            ref = np.empty((m, n), dtype=np.float64)
+            for i in range(0, m, 32):
+                ref[i:i+32] = reference(dgemm, a[i:i+32], b)
+            ok &= measure(writer, methods, "server_signed", a, b, ref)
+            del a, b
+    return ok
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
+    parser.add_argument("--server-depths", action="store_true",
+                        help="run only the six K=500000 accuracy checks (over 2 GiB of RAM)")
     args = parser.parse_args()
     print(f"NumPy {np.__version__}, PCG64 seeds {SEED}, 789445", file=sys.stderr)
     accelerate = ct.CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
@@ -87,6 +110,8 @@ def main():
     }
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(("inputs", "m", "n", "k", "name", "cells", "failed", "max_error", "rms"))
+    if args.server_depths:
+        return 0 if long_inputs(out, methods, dgemm) else 1
     ok = True
     for m, n, k in SHAPES:
         rng = np.random.Generator(np.random.PCG64(SEED))

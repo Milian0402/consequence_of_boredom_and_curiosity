@@ -7,7 +7,7 @@ import random
 from pathlib import Path
 from statistics import geometric_mean, median, stdev
 
-from score import PEERS, SEEDS, load, metrics
+from score import PANELS, PEERS, SEEDS, load, metrics
 
 
 def sign_test(ratios):
@@ -51,7 +51,7 @@ def analyze(case, values, rng):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("panel", choices=("public", "unseen", "edges", "rotating", "large", "compact"))
+    parser.add_argument("panel", choices=PANELS)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--table", type=Path)
     args = parser.parse_args()

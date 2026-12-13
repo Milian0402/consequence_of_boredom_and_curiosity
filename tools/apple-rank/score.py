@@ -11,8 +11,10 @@ from statistics import geometric_mean, median
 
 HERE = Path(__file__).resolve().parent
 JIT = ("xsmm", "cached")
-PEERS = ("maxmul", "mp", "apple", "eigen", "fixed", "elastic", "openblas", "ulm", "blis", "brew") + JIT
+ORIGINAL = ("maxmul", "mp", "apple", "eigen", "fixed", "elastic", "openblas", "ulm", "blis", "brew")
+PEERS = ORIGINAL + JIT + ("mpcol", "vdsp")
 METHODS = ("cob", "base") + PEERS
+PANELS = ("public", "unseen", "edges", "rotating", "large", "compact", "device", "server")
 SEEDS = (2309, 4218, 6637, 8716)
 ROUNDS = len(METHODS)
 WORK = 4_000_000_000
@@ -127,7 +129,7 @@ def summary(name, records):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("panel", choices=("public", "unseen", "edges", "rotating", "large", "compact"))
+    parser.add_argument("panel", choices=PANELS)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--table", type=Path)
     args = parser.parse_args()
@@ -145,7 +147,7 @@ def main():
     for seed in SEEDS:
         summary(str(seed), [metrics(v, seed) for v in times.values()])
     summary(args.panel, records)
-    original = [min(r[p] for p in PEERS if p not in JIT) for r in records]
+    original = [min(r[p] for p in ORIGINAL) for r in records]
     print("Initial ten rivals", f"{geometric_mean(original):.5f}", sum(x > 1 for x in original), "wins")
     print("Ahead on every seed", sum(min(r[f"speed_{s}"] for s in SEEDS) > 1 for r in records))
     print("Within 1%", sum(.99 <= r["speed"] <= 1.01 for r in records))

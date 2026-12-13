@@ -139,7 +139,11 @@ static void run(const char *family, int m, int n, int k, unsigned seed, int inde
                 fail("input changed before timing");
             for (size_t i = 0; i < c.size; ++i) {
                 double d = std::abs(c.data[i] - ref[i]);
-                if (!std::isfinite(d)) fail("nonfinite error");
+                if (!std::isfinite(d)) {
+                    std::fprintf(stderr, "%s %dx%dx%d nonfinite result at index %zu\n",
+                                 method.name.c_str(), m, n, k, i);
+                    fail("failed FP64 comparison");
+                }
                 method.error = std::max(method.error, d);
                 method.squared_error += d * d;
             }

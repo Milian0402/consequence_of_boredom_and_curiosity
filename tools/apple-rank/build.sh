@@ -79,18 +79,17 @@ compile_cob() {
 compile_cob cob "$current"
 compile_cob base "$previous"
 
-# Rebuild only the three streaming assembly routines that need ABI saves.
-# Compile the original non-streaming C dispatcher for Apple cores.
+# Use MpGEMM's unmodified assembly. Its C dispatcher only needs integer
+# arithmetic. Keep live SIMD registers out of the calls into streaming code.
 mkdir mp
 git -C "$mp" archive HEAD src | tar -xf - -C mp
 make -C mp/src -j3 all
-python3 "$tools/prepare_mp.py"
-cc -O3 -ftree-vectorize -mcpu=apple-m4 -c mp/src/smegemm.c -o apple_dispatch.o
-cc -O3 -march=armv9-a+sme2+sme+sme-f64f64 -c abi_*.S
+cc -O3 -mcpu=apple-m4 -mgeneral-regs-only -c mp/src/smegemm.c -o apple_dispatch.o
 c++ -O3 -std=c++20 -mcpu=apple-m4 -march=armv8.7-a+sme+sme2 -I"$max" \
     -c "$max"/sme/v5/sme-1x4-fusedpack-v51.cpp -o v51.o
-c++ -O3 -std=c++20 -I"$max" "$tools/peers.cpp" abi_*.o apple_dispatch.o \
+c++ -O3 -std=c++20 -I"$max" "$tools/peers.cpp" apple_dispatch.o \
     mp/src/libmatmul.a v51.o -framework Accelerate -dynamiclib -o peers.dylib
+python3 "$tools/check_mp.py" >> revisions.txt
 c++ -O3 -std=c++17 -DNDEBUG -mcpu=apple-m4 -I"$eigen" -dynamiclib \
     "$tools/eigen.cpp" -o eigen.dylib
 cc -O3 -DUSE_OPENBLAS -I"$openblas/include" "$tools/cblas.c" -dynamiclib \
@@ -128,7 +127,11 @@ c++ -O3 -std=c++20 -D_DARWIN_C_SOURCE -Wall -Wextra -Wl,-stack_size,0x20000000 -
     "$tools/bench.cpp" -o bench
 cc -O3 -std=c11 -D_DARWIN_C_SOURCE -Wall -Wextra -Wpedantic -Icob/include \
     "$tools/guards.c" cob.dylib -o guards
+# Only this isolated executable substitutes the allocation function.
+cc -O3 -std=c11 -mcpu=apple-m4 -march=armv8.7-a+sme+sme2 -D_DARWIN_C_SOURCE \
+    -Daligned_alloc=retry_alloc -c cob/third_party/maxmulsk/strassen_leaf.c -o retry_leaf.o
+cc -O3 -std=c11 -Wall -Wextra -Wpedantic "$tools/retry.c" retry_leaf.o -o retry
 brew_lib=$(otool -L brew.dylib | awk '/libopenblas.*dylib / {print $1; exit}')
 test -f "$brew_lib"
-shasum -a 256 ./*.dylib bench guards "$brew_lib" > binaries.sha256
+shasum -a 256 ./*.dylib bench guards retry "$brew_lib" > binaries.sha256
 cat revisions.txt
