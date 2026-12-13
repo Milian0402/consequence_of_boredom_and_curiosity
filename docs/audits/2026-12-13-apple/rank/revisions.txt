@@ -1,0 +1,25 @@
+https://github.com/UlasSertan/MaxMulSK.git 7473af234eeaa79061bcc693acca77ad8a4e9c75
+https://github.com/MpGEMM/mpgemm.git 419d283c0b9128eabc582e2aa003afb91c6eff8e
+https://gitlab.com/libeigen/eigen.git dea5cc537f74ed0fa71662c6e76a83209452f2d4
+https://github.com/ARM-software/kleidiai.git ab3f4b24a75f0667a1af9ebfe27e94efa7ce97e1
+https://github.com/michael-lehn/ulmBLAS.git c6c5f52ca0d2cf97c1fff96de05bd05ac14571b2
+https://github.com/flame/blis.git 235ef8ec097c43ab8299c89071af1b5b5e180843
+https://github.com/libxsmm/libxsmm.git 7944bf36cf847c846b3fa0eb194789295e00b624
+https://github.com/OpenMathLib/OpenBLAS.git 603885ed3864ac951764dc752924fe206e21f274
+cob 8dd7d095aba8e04664c9fd8759e6e0b525a4211d
+base a13b6bb50545aa37afce30c903b111c7d2b24d71
+#define OPENBLAS_VERSION " OpenBLAS 0.3.34 "
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+Apple clang version 21.0.0 (clang-2100.4.1.1)
+Target: arm64-apple-darwin27.2.0
+Thread model: posix
+InstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin
+Apple M5 Max
+mp preserves d8-d15 once around row_sgemm
+mpcol preserves d8-d15 once around col_sgemm
+LIBXSMM version=2.1.0 target=appl_m4 mode=FP32-JIT inputs=unpacked beta=0
+Ten LIBXSMM FP32 layouts passed, including same-shape stride changes and fresh inputs
+LIBXSMM version=2.1.0 target=appl_m4 mode=FP32-JIT inputs=unpacked beta=0
+Ten LIBXSMM FP32 layouts passed, including same-shape stride changes and fresh inputs

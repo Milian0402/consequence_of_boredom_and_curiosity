@@ -1,0 +1,2 @@
+cc -O3 -std=c11 -Wall -Wextra -Wpedantic -Iinclude -D_DARWIN_C_SOURCE -DCOB_USE_NEON=1 -DCOB_WITH_STRASSEN_SME_LEAF=1 -c src/gemm.c -o build/gemm.o
+cc -O3 -std=c11 -Wall -Wextra -Wpedantic -Iinclude -D_DARWIN_C_SOURCE -DCOB_USE_NEON=1 -mcpu=apple-m4 -march=armv8.7-a+sme+sme2  -c third_party/maxmulsk/strassen_leaf.c -o build/strassen_sme_leaf.o

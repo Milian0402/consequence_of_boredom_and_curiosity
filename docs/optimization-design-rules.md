@@ -36,19 +36,21 @@ These rules summarize repeated findings from the optimization timeline. They are
   a 5% equal-shape geometric-mean win with neutral excluded-family guards.
   Exact-cell wins can polish a proven architecture, but do not count as a major
   milestone by themselves.
-- One-level Strassen is worthwhile only for large balanced contiguous inputs on
-  this backend. Keep the general floor at 6144 and the 4:3 aspect-ratio guard.
-  Exact squares have a separately validated lower floor at 5632. Keep other
-  sub-6144 rectangles classical; 1536 and 2048 shapes lost badly because
-  packing, sums, and merges dominated.
-  Validate full-output max and RMS error, not only a sampled checksum.
-- Keep the fused Strassen recombination: `M2`/`M3`/`M4` write directly into
-  their first C quadrant via `ldc`, `M1` and `M5` apply through fused
-  multi-quadrant passes that read each product buffer once, and every quadrant
-  preserves the old per-pass floating-point evaluation order so output stays
-  bit-identical. Accepted at `1.0495x` paired median on `5632^3` with the
-  `6144x6400x6144` guard positive. Any future schedule change should keep the
-  bit-identical-order property or revalidate accuracy explicitly.
+- Measure the Strassen crossover for the actual packing schedule. The older
+  Apple approach formed whole quadrants and used floors of 5632 for squares
+  and 6144 for balanced rectangles. The December SME kernel combines the
+  quadrants while packing. Its square threshold starts at 2560. Rectangle
+  selection considers the harmonic mean of all three dimensions, alignment,
+  strides and temporary space. See the [current rules](kernels.md).
+- Test the order of the output additions as well as the product count.
+  Form `(M1 - M2) + M3` directly when assembling the last quadrant. Adding
+  M4 into both large terms before subtracting them loses small differences
+  even when the final answer is exactly representable. Exercise biased
+  inputs, cancelling bands, sparse large elements and signed random data.
+  Record maximum and RMS error across the entire output.
+- Compare complete public calls when adding a second level. Count the
+  workspace for the inputs to the seven outer products and their shared
+  output. Test the fallback path with a failed first allocation.
 - Keep one-shot, packed-B, and packed-AB claims separate. More-prepacked results
   are useful ceilings but do not prove the less-prepacked public path is faster.
 - Use `COB_BENCH_ONLY` or `tools/counter_probe.sh` for hardware-counter runs so
@@ -410,8 +412,10 @@ These rules summarize repeated findings from the optimization timeline. They are
 
 ## External Baselines
 
-- Treat MIT-licensed MpGEMM as an in-scope baseline. Use isolated alternating
-  processes until same-process SME interleaving is proven stable.
+- Include MIT-licensed MpGEMM. The Apple [adapter](../tools/apple-rank/peers.cpp)
+  preserves the callee-saved SIMD registers and the [build check](../tools/apple-rank/check_mp.py)
+  inspects the dispatcher. Test the assembly ABI before using a new revision
+  in an interleaved comparison.
 - Treat KleidiAI FP32 SME2 compute-only results as an upper-bound/reference. Its direct one-shot path includes both LHS and RHS packing and was not faster on the tested public one-shot shapes.
 - Treat packages that wrap Accelerate or ship no inspectable source separately from licensed open-source GEMM implementations.
 - If a source-available project has unclear licensing, document its numbers separately from the "open-source" claim.

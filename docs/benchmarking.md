@@ -5,6 +5,8 @@ start with the [README](../README.md).
 
 For the M5 Max comparison, follow the [single-thread reproduction guide](../tools/apple-rank/README.md). It rebuilds each contender, checks the answers against FP64, rotates the timing order and reports a separate score against the fastest rival for each matrix shape.
 
+Use the [December measurements](audits/2026-12-13-apple/README.md) to check the results offline. The [paired and first-call controls](../tools/apple-pairs/README.md) change the timing conditions separately from the warm comparison.
+
 ## Basic benchmark
 
 ```sh

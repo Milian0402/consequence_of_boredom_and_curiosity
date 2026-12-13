@@ -1,10 +1,16 @@
 # Project Status
 
-Updated November 26, 2026.
+Updated December 13, 2026.
 
 ## Goal
 
 The project aims to lead single-threaded CPU multiplication of row-major FP32 matrices, `C = A × B`. The public one-shot call includes packing and allocation. Packed inputs have a separate benchmark contract. COB has verified wins on specific Apple, AMD and Arm workloads. Other implementations lead on other tested shapes. [Results by CPU, input and layout](audits/2026-11-25-ranking/README.md)
+
+## December measurements
+
+The [Apple M5 Max comparison](audits/2026-12-13-apple/README.md) measures the public one-shot call on the 35 shapes published by MaxMulSK. COB led 35 of 35, compared with 10 of 35 for the previous version. The geometric mean throughput rose 23.3% over that version and reached 1.198× the fastest tested rival per shape.
+
+The [new kernels](kernels.md) overlap packing with multiplication on the same thread. Large products can use two levels of Strassen. They use more workspace at 9,344 square. Input checks can select slower, more accurate accumulation for long or biased reductions. The new build passed all 95 [stress cases](audits/2026-12-13-apple/checks/stress.csv). The earlier build exceeded the absolute error limit on 63.
 
 ## November measurements
 
@@ -43,7 +49,7 @@ The July re-audit found that OpenBLAS led at `64³`, Accelerate won several layo
 - Claim-audit tooling that records hardware context, route-aware CSVs, gap
   reports, sanity warnings, and summary output.
 
-The most important performance wins came from:
+Earlier performance work included the following changes.
 
 - AMX packed-`B` routing and blocking.
 - SME packed-`B` and direct-`B` tuple-load paths.
@@ -94,6 +100,8 @@ The most important performance wins came from:
 
 ## Earlier Apple-specific limits
 
+The findings below describe the earlier implementations and their benchmarks. The [kernel reference](kernels.md) describes the current dispatch rules.
+
 - MpGEMM is now MIT licensed and must be included in future open-source audits.
 - A bounded hardware-guided search over 11 `16x64` and six native-layout
   `32x32` SME schedules found no stable winner on the exercised packed-B reuse
@@ -106,15 +114,15 @@ The most important performance wins came from:
   hardware and OS.
 - Pack-native Strassen removed intermediate row-major materialization and
   repacking while retaining the same three-buffer workspace, but was neutral at
-  `5632^3` in cooled paired validation. Keep the current row-major
-  linear-combination schedule, now with the July 13 fused recombination
-  passes on the merge side.
+  `5632^3` in cooled paired validation. The December kernel changes which
+  tiles do the work and how the first four products are recombined.
 - Three full-route m64 ownership redesigns were correct but substantially
   slower: no-copy AMX source-B panel reuse, direct-source-B SME `32x32`, and a
   fused-pack SME `32x32` one-panel scratch design. Keep the current `16x64`
   SME direct and packed-B-reuse routes.
-- Same-process COB/MpGEMM interleaving crashed during the July 12 audit. Use
-  isolated alternating processes until that interaction is understood.
+- Same-process COB/MpGEMM interleaving crashed during the July audit. The
+  December [comparison](../tools/apple-rank/README.md) protects callee-saved
+  registers and checks the compiled C dispatcher before interleaving.
 - The May 27 focused MpGEMM calibration appeared to clear the old `m = 64`
   gaps, but the July current-head audit supersedes that result for publication.
 - Earlier C-level probes did not close that gap: B-panel-first traversal,

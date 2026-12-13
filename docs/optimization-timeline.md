@@ -1,6 +1,6 @@
 # Optimization Attempt Timeline
 
-Last updated: 2026-07-12
+Updated December 13, 2026.
 
 This tracks the matrix-multiplication speed work so far. The narrow comparison
 scope is single-threaded FP32 row-major GEMM for `C = A * B` with `alpha = 1`
@@ -21,6 +21,35 @@ use the git history for this file; the current recent sequence is anchored by:
 - `7fae628` Increase B-pack prefetch distance.
 
 ## Timeline
+
+### December 13, 2026 · Single-thread Apple kernels
+
+- `c674894` recorded the [measurement plan and shape lists](../tools/apple-rank/protocol.md).
+  The public set came from MaxMulSK. The other two lists stayed out of kernel selection.
+- `675e291` and `648ecae` split packing the next B stripe over the tiles that
+  multiply the current stripe. On tall products the analogous schedule
+  transposes A while computing the preceding rows. For shallow products,
+  `59c193c` and `64f504d` prefetch the operands and store four output rows
+  together.
+- `050371c`, `d8eb1fe` and `7913da0` reduced the cost of short rows,
+  short columns and long dots. Changing the signs of selected Strassen inputs
+  helped a positive-input test but lost the gain when both inputs changed
+  signs. The replacement samples common depth positions before choosing how
+  to accumulate the terms.
+- `2bbc66d` preserved the small difference between M1 and M2 in a sparse
+  example. `93cefae` kept the debug build within a small caller stack.
+  The guard checks cover individual row ends and beginnings.
+- `512a191` removed the small-square table. `fbc78d1` uses register
+  transposes for a single B panel. `b852903` uses an 8 × 8 NEON kernel
+  for tiny aligned calls and shares route selection with the benchmark.
+- `35e0ec1` combined the operand additions with packing in the inner
+  Strassen level. The second level fits all 49 products into one streaming
+  region. Stress cases with cancelling bands exposed more rounding error
+  than the sampled dot alone predicted. The input check now also compares
+  sums of magnitudes against squared norms.
+- `8dd7d09` fixed the benchmark build for the [14-rival comparison](../tools/apple-rank/README.md).
+  [Long paired blocks](../tools/apple-pairs/README.md) include a control
+  that compares two labels for the exact same function.
 
 ### 2026-07-09: broad medium high-K SME pack-and-reuse
 

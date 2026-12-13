@@ -4,7 +4,15 @@ COB multiplies two row-major FP32 matrices on one CPU thread. It computes **C = 
 
 ## How fast is it?
 
-**General FP32.** On an Apple M5 Max, COB beat all five tested libraries on a 9344 × 9344 square chosen before the run. It was **1.174×** as fast as MaxMulSK and won all six paired calls against it. Every implementation passed the full-output accuracy check. MaxMulSK led a separate 4096-square control. On Linux Neoverse N2, standalone COB led two of eight tested layouts, and COB with sequential OpenBLAS led two more. [Apple results by competitor](docs/audits/2026-11-25-ranking/earlier/README.md) · [Apple control](docs/audits/2026-11-25-strassen-sme.md) · [Linux results by layout](docs/audits/2026-11-25-ranking/bf16-components/README.md)
+On one thread of an **Apple M5 Max**, COB led on **all 35 [MaxMulSK benchmark shapes](https://github.com/UlasSertan/MaxMulSK/tree/7473af234eeaa79061bcc693acca77ad8a4e9c75#results)** in four independent input runs. It delivered **19.8% higher throughput** on average than the fastest of 14 rival configurations for each shape. The previous version led on 10 of 35 in the same comparison.
+
+![Throughput relative to the fastest tested rival on each of 35 shapes. COB averaged 1.198×, up from 0.973×.](docs/figures/apple-single-thread.svg)
+
+This measures warm calls on compact, signed random FP32 matrices. Each call includes packing and writing the result. Three leads were under 3%. The chart gives each shape equal weight in a geometric mean. [Results, caveats and replay](docs/audits/2026-12-13-apple/README.md) · [Timings by shape](docs/audits/2026-12-13-apple/rank/public.csv) · [Kernel design](docs/kernels.md)
+
+Across all **90** shapes, COB led **82**, up from **13**. That includes [33 of 35 new sizes](docs/audits/2026-12-13-apple/rank/unseen.csv) and [14 of 20 uneven sizes](docs/audits/2026-12-13-apple/rank/edges.csv) kept out of tuning. The average lead over the best rival was 13.7% across all 90, or 10.0% on just the 55 held out. Five of eight losses were smaller than 1%.
+
+Results vary with the hardware and inputs. In an earlier Linux Neoverse N2 comparison, standalone COB led two of eight tested layouts and COB with sequential OpenBLAS led two more. [Earlier Apple tests](docs/audits/2026-11-25-ranking/earlier/README.md) · [Linux results](docs/audits/2026-11-25-ranking/bf16-components/README.md)
 
 **FP32 inputs containing small integers.** An optional Linux library checks whether a product can be computed exactly with signed INT8 instructions. On a fresh 3584 × 3584 square, it took **138 ms on Intel** and **300 ms on Arm**. The fastest qualifying FP32 methods took **411 ms** and **1,447 ms**, respectively. The timings include checking the inputs, converting them, multiplying with sequential oneDNN and writing FP32 output. [Measured results and offline replay](docs/audits/2026-11-26-certified-inputs/README.md)
 
@@ -65,7 +73,7 @@ Callers reusing both operands can use `cob_sgemm_pack_a` and `cob_sgemm_rowmajor
 
 ## Reproduce the benchmarks
 
-Warm one-shot timings include the work each implementation performs inside the call. Prepared inputs and first calls have separate results. GFLOP/s uses the classical operation count `2 × M × N × K` divided by elapsed time, including for algorithms that perform fewer products. [Benchmarking guide](docs/benchmarking.md) · [FP32 results by CPU and shape](docs/audits/2026-11-25-ranking/README.md) · [Checked integer results](docs/audits/2026-11-26-certified-inputs/README.md)
+Warm one-shot timings include the work each implementation performs inside the call. Prepared inputs and first calls have separate results. GFLOP/s uses the classical operation count `2 × M × N × K` divided by elapsed time, including for algorithms that perform fewer products. [Benchmarking guide](docs/benchmarking.md) · [M5 Max comparison](tools/apple-rank/README.md) · [Earlier FP32 results by CPU and shape](docs/audits/2026-11-25-ranking/README.md) · [Checked integer results](docs/audits/2026-11-26-certified-inputs/README.md)
 
 ## License
 

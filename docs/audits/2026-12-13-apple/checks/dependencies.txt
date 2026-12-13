@@ -1,0 +1,16 @@
+otool -L cob.dylib
+cob.dylib:
+	cob.dylib (compatibility version 0.0.0, current version 0.0.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+
+nm -gu cob.dylib
+___chkstk_darwin
+___stack_chk_fail
+___stack_chk_guard
+_abort
+_aligned_alloc
+_bzero
+_free
+_memcpy
+_posix_memalign
+_sysctlbyname
