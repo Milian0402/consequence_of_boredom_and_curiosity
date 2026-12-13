@@ -1,0 +1,5 @@
+2560 x 2560 x 2560, kind 0, requested failure 0, rejected 0 of 1, 0 wrong, max 0
+2560 x 2560 x 2560, kind 1, requested failure 1, rejected 1 of 1, 0 wrong, max 0
+17 x 64 x 511, kind 2, requested failure 0, rejected 0 of 1, 0 wrong, max 7.62939453125e-06
+19 x 129 x 4096, kind 2, requested failure -1, rejected 2 of 2, 0 wrong, max 0
+512 x 1533 x 9216, kind 3, requested failure 3, rejected 1 of 3, 0 wrong, max 0

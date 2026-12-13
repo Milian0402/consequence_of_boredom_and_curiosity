@@ -153,6 +153,12 @@ For example, set every row of A to 1,280 ones followed by 1,280 zeros and every 
 
 [Injected allocation failures](checks/fault-initial.txt) also showed that rejecting workspace for a guarded calculation could send it back into the ordinary path. The [compact guard-page test](../../../tools/apple-pairs/bounds.c) passed [8,388 products](checks/bounds-initial.txt) on a 64 KiB stack.
 
+### Rounding correction
+
+[The correction](https://github.com/Milian0402/consequence_of_boredom_and_curiosity/commit/eb6be261b43a35fc134d825bfbeafcb5127b8dd0) checks how much the magnitudes overlap and whether large partial sums have opposite signs. It starts checking shorter products and keeps the wider sum when multiple patterns coexist. If workspace is unavailable during a guarded calculation, it can start over with 64 double-precision accumulators on the stack.
+
+This revision, labelled `guard49`, passed [all 775 cases](checks/rounding-fix.csv), with a maximum absolute error of 0.001458 or less. It passed [all five allocation controls](checks/fault-fix.txt), including one that rejects the third request after a partial result has been stored. These checks cover known counterexamples. Sampling can still miss a problematic part of a matrix. The timings above remain those of the initial build.
+
 ## Offline replay
 
 From the repository root, run the following with Python 3.9 or later.

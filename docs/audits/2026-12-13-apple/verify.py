@@ -161,4 +161,7 @@ if __name__ == "__main__":
     combined("rank")
     accuracy("stress")
     accuracy("depths")
-    rounding("rounding-initial", ["base", "cob"])
+    initial = rounding("rounding-initial", ["base", "cob"])
+    fix = rounding("rounding-fix", ["guard49"])
+    check(fix.keys() == initial.keys() and all(v["guard49"] <= .002 for v in fix.values()),
+          "rounding correction")

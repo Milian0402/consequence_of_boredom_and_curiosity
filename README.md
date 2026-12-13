@@ -12,7 +12,7 @@ This measures warm calls on compact, signed random FP32 matrices. Each call incl
 
 Across all **90** shapes, COB led **82**, up from **13**. That includes [33 of 35 new sizes](docs/audits/2026-12-13-apple/rank/unseen.csv) and [14 of 20 uneven sizes](docs/audits/2026-12-13-apple/rank/edges.csv) kept out of tuning. The average lead over the best rival was 13.7% across all 90, or 10.0% on just the 55 held out. Five of eight losses were smaller than 1%.
 
-On separate [inference dimensions](docs/audits/2026-12-13-apple/README.md#inference-dimensions), COB led 5 of 13 device cases and 44 of 69 server cases. Products with very few output columns exposed a gap. Additional [rounding tests](docs/audits/2026-12-13-apple/README.md#what-the-original-stress-test-missed) also found errors on structured inputs in this build.
+On separate [inference dimensions](docs/audits/2026-12-13-apple/README.md#inference-dimensions), COB led 5 of 13 device cases and 44 of 69 server cases. Products with very few output columns exposed a gap. Additional [rounding tests](docs/audits/2026-12-13-apple/README.md#what-the-original-stress-test-missed) found errors on structured inputs in the measured build. The [subsequent fix](docs/audits/2026-12-13-apple/README.md#rounding-correction) passed all 775 rounding cases.
 
 Results vary with the hardware and inputs. In an earlier Linux Neoverse N2 comparison, standalone COB led two of eight tested layouts and COB with sequential OpenBLAS led two more. [Earlier Apple tests](docs/audits/2026-11-25-ranking/earlier/README.md) · [Linux results](docs/audits/2026-11-25-ranking/bf16-components/README.md)
 
