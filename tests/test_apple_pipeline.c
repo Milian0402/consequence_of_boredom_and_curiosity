@@ -12,7 +12,7 @@
 extern int cob_sgemm_sme_fused_tiles(int, int, int, const float *, int, const float *, int, float *,
                                      int);
 
-enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC };
+enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC, NEAR_ONE, SEPARATE, SWAPPED, BANDS, SPLIT_ROWS };
 
 enum { rows = 17, cols = 19, guard = 29 };
 
@@ -37,6 +37,31 @@ static float value(int i, int p, int positive)
     return (v - (positive ? 0 : 7)) / 16.0f;
 }
 
+static float operand(enum fixture kind, int index, int p, int k, int right)
+{
+    switch (kind) {
+    case NEAR_ONE:
+        return right ? (k > 1024 ? 1.f - 0x1p-19f : 1.f - 0x1p-17f) : 1.f;
+    case SEPARATE:
+    case SWAPPED:
+        if (right == (kind == SEPARATE)) return p < k / 2 ? 1.f : 0.f;
+        return p < k / 2 ? 0x1p-15f : 1.f;
+    case SPLIT_ROWS:
+        if (right) return p < k / 2 ? 0.f : 1.f - 0x1p-17f;
+        return (index == 7) == (p < k / 2) ? 1.f : 0.f;
+    case BANDS:
+        if (right) return p < k / 2 ? .25f : (float)(-.25 / .35);
+        return p < k / 2 ? 1.f : .35f;
+    case PARALLEL:
+        return right ? 10923.f / 16384 : .75f;
+    case PERIODIC:
+        if (right) return (p % 2 ? -10923.f : 10923.f) / 16384;
+        return p % 4 == 1 ? 0.f : (p % 2 ? -.75f : .75f);
+    default:
+        return value(index, right ? k - 1 - p : p, kind == POSITIVE);
+    }
+}
+
 static int check(int m, int n, int k, int pad, enum fixture kind)
 {
     const int lda = k + 3 * pad, ldb = n + 5 * pad, ldc = n + 7 * pad;
@@ -46,16 +71,10 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
     double ref[rows][cols] = {{0}};
     for (int i = 0; i < m; ++i)
         for (int p = 0; p < k; ++p)
-            a[(size_t)i * lda + p] = kind == PERIODIC
-                                         ? (p % 4 == 1 ? 0.0f : (p % 2 ? -0.75f : 0.75f))
-                                     : kind == PARALLEL ? 0.75f
-                                                        : value(i % rows, p, kind == POSITIVE);
+            a[(size_t)i * lda + p] = operand(kind, i % rows, p, k, 0);
     for (int p = 0; p < k; ++p)
         for (int j = 0; j < n; ++j)
-            b[(size_t)p * ldb + j] = kind == PERIODIC ? (p % 2 ? -10923.0f : 10923.0f) / 16384.0f
-                                     : kind == PARALLEL
-                                         ? 10923.0f / 16384.0f
-                                         : value(j % cols, k - 1 - p, kind == POSITIVE);
+            b[(size_t)p * ldb + j] = operand(kind, j % cols, p, k, 1);
     memcpy(a0, a, na * sizeof(*a));
     memcpy(b0, b, nb * sizeof(*b));
     for (int i = 0; i < rows && i < m; ++i)
@@ -79,8 +98,9 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
             for (int j = 0; j < n && ok; ++j) {
                 float actual = c[(size_t)i * ldc + j];
                 double expected = ref[i % rows][j % cols];
-                if (kind == PERIODIC ? !(fabs(actual - expected) <= .002)
-                                     : actual != (float)expected) {
+                if (kind == PERIODIC || kind == NEAR_ONE || kind == BANDS
+                        ? !(fabs(actual - expected) <= .002)
+                        : actual != (float)expected) {
                     fprintf(stderr, "at (%d,%d) got %g, expected %g\n", i, j, actual, expected);
                     ok = 0;
                 }
@@ -229,6 +249,17 @@ int main(void)
     for (size_t i = 0; i < count; ++i)
         for (int pad = 0; pad <= 1; ++pad)
             if (!check(cases[i][0], cases[i][1], cases[i][2], pad, MIXED)) return EXIT_FAILURE;
+    /* The dot can be small even when each quadrant forms large sums.
+       Reversing the operands changes which output quadrants lose bits. */
+    if (!check(2560, 2560, 2560, 1, SEPARATE) || !check(2560, 2560, 2560, 0, SWAPPED) ||
+        !check(4096, 4096, 4096, 1, BANDS))
+        return EXIT_FAILURE;
+    /* The first sampled row is disjoint. The others need the wider sum. */
+    if (!check(768, 768, 1536, 0, SPLIT_ROWS)) return EXIT_FAILURE;
+    /* The former lower bound skipped these nearly constant sums. */
+    if (!check(17, 64, 511, 1, NEAR_ONE) || !check(5, 37, 447, 0, NEAR_ONE) ||
+        !check(256, 1, 4095, 0, NEAR_ONE))
+        return EXIT_FAILURE;
     /* Multiple output chunks in each direction and a short final K slice. */
     if (!check(513, 129, 8195, 1, POSITIVE) || !check(17, 1025, 24577, 1, POSITIVE))
         return EXIT_FAILURE;
@@ -254,6 +285,6 @@ int main(void)
         !check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 26);
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 33);
     return EXIT_SUCCESS;
 }

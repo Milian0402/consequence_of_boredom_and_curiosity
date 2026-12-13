@@ -4248,19 +4248,41 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
         }
     }
     int hits = 0, parallel = 0, aligned = 0, empty = 0;
+    /* Look for cancellation between regions of a large product. */
+    const int inspect = check_depth && depths == 64 && m >= 768 && n >= 768;
+    int disjoint = 0, biased = 0;
     for (int i = 0; i < rows; ++i) {
+        double previous[16] = {0}, block_sum[16] = {0};
         const int row = (int)((size_t)(2*i+1)*m/(2*rows));
         const float* lhs = a+(size_t)row*lda;
-        double dot[16] = {0}, abs_a = 0., norm_a = 0.;
+        double dot[16] = {0}, overlap[16] = {0}, abs_a = 0., norm_a = 0.;
         for (int t = 0; t < depths; ++t) {
             const double x = lhs[picks[t]];
             norm_a += x*x;
             if (check_depth && depths == 64) abs_a += __builtin_fabs(x);
             for (int j = 0; j < cols; ++j) dot[j] += x*rhs[t][j];
+            if (inspect) {
+                for (int j = 0; j < cols; ++j)
+                    overlap[j] += __builtin_fabs(x)*__builtin_fabs(rhs[t][j]);
+                if (t % 4 == 3) {
+                    for (int j = 0; j < cols; ++j) {
+                        block_sum[j] += __builtin_fabs(dot[j] - previous[j]);
+                        previous[j] = dot[j];
+                    }
+                }
+            }
         }
         empty += norm_a == 0.;
         for (int j = 0; j < cols; ++j) {
             const double sq = dot[j]*dot[j], norms = norm_a*norm_b[j];
+            /* A and B can put almost all their weight on different
+               parts of K. Strassen can then lose the small product as
+               it forms sums of quadrants, before any accumulation. */
+            if (inspect && overlap[j]*overlap[j] < 0.0625*norms) ++disjoint;
+            /* A dot can be small overall while each shorter group
+               accumulates with one sign. Measure the share of absolute
+               product mass left after cancellation within each group. */
+            if (inspect && block_sum[j] > 0.75*overlap[j]) ++biased;
             if (sq > 0.25*norms) ++hits;
             if (check_depth && (sq > 0.0625*norms || sq > 0.01*depths*depths)) ++aligned;
             /* Oppositely signed blocks can cancel in the sampled dot
@@ -4273,6 +4295,9 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
                 return COB_DOTS_PARALLEL;
         }
     }
+    /* Check for parallel rows first. A disjoint region can coexist
+       with rows that need more precision than short FP32 panels. */
+    if (disjoint >= required) return COB_DOTS_SPARSE;
     /* Mostly empty matrices can have isolated entries on radically
        different scales. Avoid mixing quadrants and shorten the sums. */
     if (check_depth && m >= 17 && n > 1) {
@@ -4280,6 +4305,7 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
         for (int j = 0; j < cols; ++j) empty_cols += norm_b[j] == 0.;
         if (empty * 2 >= rows || empty_cols * 2 >= cols) return COB_DOTS_SPARSE;
     }
+    if (inspect && biased*8 >= rows*cols) return COB_DOTS_COHERENT;
     /* With many terms even moderate correlation can bias an entire
        tile. Vector products have few independent samples, so use
        shorter reductions unconditionally at the longest depths. */
@@ -4298,9 +4324,19 @@ extern int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
 extern int cob_sgemm_sme_wide(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc);
 
+/* Repeated terms close to one can exceed the absolute error target
+   even before 512 additions. The one-column kernel reduces 64 partial
+   sums, so its per-lane chains only become long at greater depth. */
+static int cob_sme_check_depth(int n, int k)
+{
+    return k >= (n == 1 ? 1536 : 320);
+}
+
 static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const float *a, int lda,
     const float *b, int ldb)
 {
+    if (k < 512)
+        return cob_sample_dots(m, n, k, a, lda, b, ldb, 2, 16, 1);
     if (k < 1536)
         return cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 16, 1);
     /* Retain the depth coverage on small outputs but sample fewer
@@ -4308,6 +4344,27 @@ static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const flo
     if (m < 16 || n < 64 || (size_t)m*n <= 65536)
         return cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 64, 1);
     return cob_sample_dots(m, n, k, a, lda, b, ldb, 16, 64, 1);
+}
+
+/* The input check has already ruled out the ordinary path. If workspace
+   is unavailable, finish the multiply with a bounded stack buffer. Use
+   full-width sums even when a partial product was written before failure. */
+static int cob_sme_without_workspace(int m, int n, int k, const float* a, int lda,
+    const float* b, int ldb, float* c, int ldc)
+{
+    for (size_t i = 0; i < (size_t)m; ++i) {
+        for (size_t j = 0; j < (size_t)n; j += 64) {
+            double sum[64] = {0};
+            const int width = cob_min_i32(64, n - (int)j);
+            for (size_t t = 0; t < (size_t)k; ++t) {
+                const double x = a[i*lda+t];
+                const float* row = b+t*ldb+j;
+                for (int col = 0; col < width; ++col) sum[col] += x*row[col];
+            }
+            for (int col = 0; col < width; ++col) c[i*ldc+j+col] = (float)sum[col];
+        }
+    }
+    return 1;
 }
 
 /* Large, similarly directed rows and columns amplify absolute rounding
@@ -4319,16 +4376,15 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
 {
     const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, lda, b, ldb);
     if (pattern == COB_DOTS_MIXED) return 0;
-    if (pattern == COB_DOTS_SPARSE)
-        return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc, 512);
     if (pattern == COB_DOTS_PARALLEL) {
         int f64 = 0;
         size_t size = sizeof(f64);
         if (!sysctlbyname("hw.optional.arm.FEAT_SME_F64F64", &f64, &size, NULL, 0) && f64 &&
             cob_sgemm_sme_wide(m, n, k, a, lda, b, ldb, c, ldc)) return 1;
-    } else if (k <= 8192 && m > 16 && n > 1) {
-        if (k <= 512) return 0;
-        return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc, 512);
+    } else if (pattern == COB_DOTS_SPARSE || (k <= 8192 && m > 16 && n > 1)) {
+        if (k <= 512 && pattern != COB_DOTS_SPARSE) return 0;
+        return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc, 512) ||
+            cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);
     }
 
     const int mc = cob_min_i32(m, 512), nc = cob_min_i32(n, 1024);
@@ -4336,7 +4392,7 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
     const int kc = pattern == COB_DOTS_PARALLEL ? 8 :
         (n == 1 ? 1024 : (k >= 16384 ? 128 : 512));
     double *sum = cob_aligned_alloc(128, (size_t)mc * nc * sizeof(*sum));
-    if (!sum) return 0;
+    if (!sum) return cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);
     for (size_t i = 0; i < (size_t)m; i += mc) {
         const int rows = cob_min_i32(mc, m - (int)i);
         for (size_t j = 0; j < (size_t)n; j += nc) {
@@ -4356,7 +4412,7 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
                 if (!done && !cob_sgemm_sme_classical(rows, cols, depth, left, lda,
                                                        right, ldb, out, ldc, 1024)) {
                     free(sum);
-                    return 0;
+                    return cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);
                 }
                 for (int r = 0; r < rows; ++r)
                     for (int x = 0; x < cols; ++x)
@@ -4513,7 +4569,7 @@ const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const f
 #if defined(COB_USE_HK15)
     return "hk15_dispatch";
 #endif
-    if (k >= 512 && (n != 1 || k >= 4096)) {
+    if (cob_sme_check_depth(n, k)) {
         const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, k, b, n);
         if (pattern == COB_DOTS_PARALLEL) return "sme_wide_guard";
         if (pattern == COB_DOTS_SPARSE) return "sme_sparse_guard";
@@ -4583,7 +4639,7 @@ void cob_sgemm_rowmajor_base(
     if (cob_n2_try_sgemm(m, n, k, a, lda, b, ldb, c, ldc)) return;
 #endif
 #if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME) && defined(COB_USE_APPLE_AMX)
-    if (k >= 512 && (n != 1 || k >= 4096) && m >= 1 && n >= 1 && a && b && c &&
+    if (cob_sme_check_depth(n, k) && m >= 1 && n >= 1 && a && b && c &&
         lda >= k && ldb >= n && ldc >= n && cob_apple_sme2p1_available() &&
         !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, a, (size_t)(m-1)*lda+k) &&
         !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, b, (size_t)(k-1)*ldb+n) &&

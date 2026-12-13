@@ -44,9 +44,9 @@ Arm64 also has an 8 × 8 NEON kernel. On Linux x86-64, COB can select AVX-512 or
 
 ### Apple accuracy on long reductions
 
-On the Apple one-shot path, K of at least 512 triggers an input check. For a single output column the threshold is 4096. Up to 16 sampled rows and columns share up to 64 depth positions. The check looks for aligned dot products, small variation in both input magnitudes and mostly empty rows or columns. This helps identify products where adding quadrants or rounding in one direction for many terms can amplify error.
+On the Apple one-shot path, K of at least 320 triggers an input check. For a single output column the threshold is 1536. Up to 16 sampled rows and columns share up to 64 depth positions. The check looks for aligned dot products, small variation in both input magnitudes and mostly empty rows or columns. For products with at least 768 rows and columns and 1536 depth terms, the check also compares the magnitudes of individual products with partial sums over groups of four samples. This can catch regions with large values in different positions, or sums of one sign that cancel across groups. These patterns can amplify error when adding quadrants or rounding many terms in one direction.
 
-COB can switch to short classical reductions, combine partial sums in FP64, or use [FP64 SME arithmetic](../src/cob_sme_wide.inc) when the hardware supports it. Inputs and outputs are still FP32. These paths can be slower. Sampling cannot guarantee a fixed absolute error for arbitrary inputs. Compare the [stress cases](../tools/apple-rank/stress.py) separately from the warm signed-input timings.
+COB can switch to short classical reductions, combine partial sums in FP64, or use [FP64 SME arithmetic](../src/cob_sme_wide.inc) when the hardware supports it. Inputs and outputs are still FP32. If allocation fails during a guarded computation, COB can recompute the product using a stack buffer of 64 doubles. These paths can be slower. Sampling cannot guarantee a fixed absolute error for arbitrary inputs. Compare the [stress cases](../tools/apple-rank/stress.py) separately from the warm signed-input timings.
 
 ## Strassen and Winograd
 
