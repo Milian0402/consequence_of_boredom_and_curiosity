@@ -15,6 +15,13 @@ class TestReplay(unittest.TestCase):
         self.assertEqual(score.schedule("rotating", 23, 1379, 199), (540, 108))
         self.assertEqual(score.schedule("rotating", 4096, 4096, 4096), (3, 3))
 
+    def test_scorer_pin(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            (folder / "protocol.sha256").write_text("0" * 64 + "  ./score.py\n")
+            with self.assertRaisesRegex(ValueError, "wrong scorer"):
+                score.load("public", folder)
+
     def test_paired(self):
         # This shape's fastest rival by median raw time differs from the
         # fastest by paired ratios. The rival must also stay fixed per shape.

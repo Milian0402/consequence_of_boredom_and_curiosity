@@ -8,8 +8,8 @@ __arm_locally_streaming __arm_new("za")
                                                                       double *right)
 {
     if (svcntsd() != 8) return 0;
-    _Alignas(64) float ap[16 * 512];
-    _Alignas(64) double left[16 * 512];
+    double *left = right + 512 * stride;
+    float *ap = (float *)(left + 16 * 512);
     const svbool_t d = svptrue_b64();
     const svbool_t s = svptrue_b32();
     for (size_t t = 0; t < (size_t)k; t += 512) {
@@ -90,7 +90,11 @@ int cob_sgemm_sme_wide(int m, int n, int k, const float *a, int lda, const float
 {
     const size_t mc = min_size(512, ((size_t)m + 15) / 16 * 16);
     const size_t nc = min_size(512, ((size_t)n + 31) / 32 * 32);
-    double *sum = aligned_alloc(128, (mc + 512) * nc * sizeof(*sum));
+    /* One allocation holds C, the converted B block, then A in both
+       precisions. Keep the 96 KiB transpose area off the worker stack. */
+    const size_t cells = (mc + 512) * nc;
+    const size_t extra = 16 * 512 * (sizeof(double) + sizeof(float));
+    double *sum = aligned_alloc(128, cells * sizeof(*sum) + extra);
     if (!sum) return 0;
     for (size_t i = 0; i < (size_t)m; i += mc) {
         const size_t rows = min_size(mc, m - i);

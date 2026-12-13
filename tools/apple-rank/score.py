@@ -41,6 +41,8 @@ def load(panel, folder):
         for record in manifest.read_text().splitlines():
             digest, name = record.split(maxsplit=1)
             checksums[Path(name).name] = digest
+        running_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        require(checksums.get("score.py") == running_hash, "wrong scorer for this run")
         for name in (f"{panel}.txt", "score.py", "run.sh", "bench.cpp"):
             actual = hashlib.sha256((protocol / name).read_bytes()).hexdigest()
             require(checksums.get(name) == actual, f"{name} has changed since the run")

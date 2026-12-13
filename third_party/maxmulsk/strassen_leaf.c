@@ -954,7 +954,8 @@ __attribute__((always_inline))
 static inline void cob_sme_transposed_short_rows(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc) __arm_streaming __arm_inout("za")
 {
-    enum { panel_depth = 1024 };
+    // Bound the transpose to 32 KiB, including when a small-stack thread calls us.
+    enum { panel_depth = 512 };
     _Alignas(64) float packed_a[panel_depth * 16];
     for (size_t p = 0; p < (size_t)k; p += panel_depth) {
         const int depth = (int)min_size(panel_depth, k - p);

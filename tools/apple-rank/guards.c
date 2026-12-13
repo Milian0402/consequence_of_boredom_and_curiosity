@@ -2,6 +2,7 @@
    from the timing harness because mmap and mprotect dominate its cost. */
 #include "cob_gemm.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,8 +75,47 @@ static int product(int m, int n, int k, int left)
     return ok;
 }
 
+/* Exercise the transpose workspaces on a caller with a small stack.
+   The main thread waits for this worker before continuing. */
+static void *small_stack(void *unused)
+{
+    (void)unused;
+    int ok = product(11, 513, 1577, 0) && product(87, 181, 1024, 1);
+    const int m = 33, n = 75, k = 2048;
+    float *a = malloc(m*k*sizeof(*a)), *b = malloc(k*n*sizeof(*b));
+    float *c = malloc(m*n*sizeof(*c));
+    check(a && b && c, "small stack test");
+    for (int i = 0; i < m*k; ++i) a[i] = 0.75f;
+    for (int i = 0; i < k*n; ++i) b[i] = 10923.f/16384;
+    cob_sgemm_rowmajor(m, n, k, a, k, b, n, c, n);
+    for (int i = 0; i < m*n; ++i)
+        if (c[i] != 1024.03125f) ok = 0;
+    free(a);
+    free(b);
+    free(c);
+    return ok ? NULL : (void *)"small stack test failed";
+}
+
+static void check_stack(void)
+{
+    pthread_attr_t attr;
+    pthread_t caller;
+    void *result;
+    check(!pthread_attr_init(&attr), "pthread_attr_init");
+    check(!pthread_attr_setstacksize(&attr, 64 * 1024), "pthread_attr_setstacksize");
+    check(!pthread_create(&caller, &attr, small_stack, NULL), "pthread_create");
+    check(!pthread_attr_destroy(&attr), "pthread_attr_destroy");
+    check(!pthread_join(caller, &result), "pthread_join");
+    if (result) {
+        fprintf(stderr, "%s\n", (const char *)result);
+        exit(EXIT_FAILURE);
+    }
+    puts("Passed three products on a 64 KiB stack");
+}
+
 int main(void)
 {
+    check_stack();
     const int shapes[][3] = {
         {512, 2048, 512},  {1024, 1024, 1024}, {1025, 1473, 1539}, {768, 3136, 1665},
         {369, 896, 1321},  {512, 801, 1479},   {512, 481, 1913},   {445, 1055, 2115},

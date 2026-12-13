@@ -420,8 +420,10 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_direct_rows(
     float *c, int ldc, size_t max_depth)
 {
     if (svcntsw() != 16 || n < 64) return 0;
-    const size_t kc = min_size(1024, max_depth);
-    _Alignas(128) float ap[16 * 1024];
+    /* A single panel, reused in-place, leaves stack space for the caller. */
+    enum { panel_depth = 768 };
+    const size_t kc = min_size(panel_depth, max_depth);
+    _Alignas(128) float ap[16 * panel_depth];
     for (size_t t = 0; t < depth; t += kc) {
         const float *a = left + t, *b = right + t * ldb;
         const size_t k = min_size(kc, depth - t);

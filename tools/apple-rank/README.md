@@ -26,7 +26,7 @@ Use Python 3.9 or later. Each replay validates ordering, seed, batch sizes, CPU 
 ```sh
 python3 tools/apple-rank/test_score.py
 for panel in public unseen edges rotating large; do
-    python3 tools/apple-rank/score.py "$panel" build/measurements
+    python3 build/measurements/protocol/score.py "$panel" build/measurements
 done
 ```
 
@@ -42,4 +42,4 @@ For each shape, take the median of the paired rival time divided by the COB time
 
 Every timed method first fills a NaN-poisoned output. The harness checks every element against binary64 DGEMM, both inputs and allocation boundaries. Each timed batch checks the middle element and output guards. The process-to-caller CPU time ratio must be within 2% of one per method and shape. This is a check for additional CPU workers. It cannot guarantee constant frequency or pin the caller to a particular core.
 
-The separate `guards` executable places inaccessible pages immediately before or after each row. The `stress.py` run compares old and new COB on positive, sign-paired, shifted, periodic and other correlated inputs. Its results are excluded from the speed ranking. The absolute error limit of 0.002 applies only to the tested distributions. Arbitrary FP32 matrices can exceed it.
+The separate `guards` executable places inaccessible pages immediately before or after each row. It also checks three products on a caller with a 64 KiB stack. The `stress.py` run compares old and new COB on positive, sign-paired, shifted, periodic and other correlated inputs. Its results are excluded from the speed ranking. The absolute error limit of 0.002 applies only to the tested distributions. Arbitrary FP32 matrices can exceed it.
