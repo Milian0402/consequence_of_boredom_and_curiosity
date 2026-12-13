@@ -1,0 +1,20 @@
+[package]
+name = "one_thread_comparison"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "lib.rs"
+
+[dependencies]
+coral-aarch64 = { version = "=0.1.1", default-features = false }
+matrixmultiply = { version = "=0.3.11", default-features = false, features = ["std"] }
+gemm = { version = "=0.19.0", default-features = false, features = ["std", "experimental-apple-amx"] }
+tract-data = "=0.23.11"
+tract-linalg = { version = "=0.23.11", default-features = false }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
