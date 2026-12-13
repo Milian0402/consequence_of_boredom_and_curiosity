@@ -10,7 +10,7 @@ from statistics import median
 
 ROOT = Path(__file__).resolve().parent
 RIVALS = "maxmul mp apple eigen fixed elastic openblas ulm blis brew xsmm cached mpcol vdsp".split()
-PANELS = ("public", "unseen", "edges", "rotating")
+PANELS = ("public", "unseen", "edges", "rotating", "large", "compact", "device", "server")
 SEEDS = (2309, 4218, 6637, 8716)
 
 
@@ -118,6 +118,27 @@ def combined(folder):
               f"vs old {geo(c):.5f}  total {elapsed:.5f}")
 
 
+def rounding(file, labels):
+    rows = list(read(f"checks/{file}.csv"))
+    check(len(rows) == 775 * len(labels), file)
+    seen = defaultdict(dict)
+    for r in rows:
+        k = tuple(r[q] for q in ("inputs", "m", "n", "k"))
+        check(r["name"] in labels and r["name"] not in seen[k], file)
+        target, lo, hi = (float(r[q]) for q in ("target", "minimum", "maximum"))
+        check(lo <= hi and all(map(math.isfinite, (target, lo, hi))), file)
+        error = max(abs(lo - target), abs(hi - target))
+        same(error, r["max_error"], file)
+        check(int(error <= .002) == int(r["passed"]), file)
+        seen[k][r["name"]] = error
+    check(len(seen) == 775 and all(set(v) == set(labels) for v in seen.values()), file)
+    for label in labels:
+        errors = [v[label] for v in seen.values()]
+        print(f"{file} {label}  {sum(e > .002 for e in errors)}/775 failed, "
+              f"maximum {max(errors):.10g}")
+    return seen
+
+
 def accuracy(file):
     rows = list(read(f"checks/{file}.csv"))
     for name in ("base", "cob"):
@@ -140,3 +161,4 @@ if __name__ == "__main__":
     combined("rank")
     accuracy("stress")
     accuracy("depths")
+    rounding("rounding-initial", ["base", "cob"])

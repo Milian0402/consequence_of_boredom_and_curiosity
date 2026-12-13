@@ -19,6 +19,12 @@ All 90 shapes are distinct. Across the 55 kept out of tuning, COB led 47 and del
 
 The 90-shape summary gives equal weight to all shapes. Each of the four runs scored between 1.129× and 1.141×. COB led 80 shapes in every run and 82 in both pairs of runs. A ratio of median times gave 84 leads and 1.138×. The per-shape score uses the median of paired ratios throughout.
 
+### Sensitivity to time spent off the CPU
+
+Using the calling thread’s CPU time for the same paired comparisons gave **1.13772×**, versus **1.13726×** by elapsed time. All 90 win or loss decisions stayed the same. Across the 92,160 timed batches in those panels, caller CPU time summed to 99.16% of elapsed time. For 985 batches it fell below 90%. Every batch remains in both estimates.
+
+[The clock comparison](timing.py) helps separate pauses from execution time. Both clocks are sensitive to processor speed, memory contention and core choice. Elapsed time determines the ranking.
+
 ## What changed
 
 - **Packing.** A tile that multiplies one part of B also copies a different part of B to the next buffer. For tall products, tiles can instead transpose the next rows of A. Both jobs run on the calling thread.
@@ -86,6 +92,39 @@ On [nine shapes with rotating inputs](rank/rotating.csv), COB led all nine overa
 
 Each batch cycled through 3 to 591 independent sets of A, B and C, at least 128 MiB combined. Inputs ranged from −1 to 1, twice the amplitude in the ranking. The largest observed absolute error for COB was 0.000265. The test changes the operands and includes per-call packing. Machine caches remain active.
 
+### 9,344 square
+
+In the [large-square check](rank/large.csv), median time was **717.5 ms** for COB, **775.6 ms** for the prior version, 872.2 ms for MaxMulSK and 880.6 ms for OpenBLAS. The new implementation scored 1.222× against MaxMulSK and 1.076× against the prior version. It won [62 of 64 paired timings](rank/large-stability.csv) against MaxMulSK and 59 against the prior version. This is one shape on which the prior version already led.
+
+By the usual `2 × M × N × K` count, that is **2.274 TFLOP/s** of equivalent throughput. Two Strassen levels reduce the actual number of multiplications. This rate cannot be interpreted as measured hardware operations per second. The largest absolute error for COB was 0.0002241.
+
+### Small squares and short, wide products
+
+COB led [15 of 16 compact cases](rank/compact.csv), up from zero. The geometric mean was 1.107× against the fastest rival per shape and 2.748× against the previous version. The eight wide cases scored 1.053×, including a practical tie at 24 × 1,088 × 280. The eight small squares scored 1.165×.
+
+At 32 square, LIBXSMM with an already generated kernel took 94.5 nanoseconds. COB took 106.8 nanoseconds and lost on three seeds, with a paired score of 0.931×. The LIBXSMM path with dispatch inside each call took 180.9 nanoseconds. Both paths use the original inputs. [Variation and seed splits](rank/compact-stability.csv)
+
+### Inference dimensions
+
+The two inference controls use the untransposed dimensions in [DeepBench](https://github.com/baidu-research/DeepBench/blob/da81ba7820739e2e506dc27f382d15be5479f98f/code/kernels/gemm_problems.h#L164-L257). Both use the same local warm FP32 protocol as the ranking. The lists overlap.
+
+On [all 13 device cases](rank/device.csv), COB was 1.600× as fast as the prior version, but only **0.924×** as fast as the best rival per shape. It led on five, up from zero. The sum of median times slightly favored COB at 1.010×. None of its leads held in every run. [Device timing stability](rank/device-stability.csv)
+
+- Only seven products had more than one output column. COB led five of them.
+- Accelerate CBLAS and vDSP split the six single-column cases three each. COB scored 0.835× across those six. The largest shortfall was at 64 × 1 × 1,216, where it delivered 65.2% of vDSP’s throughput.
+- The machine was under heavier load in the later device runs. The caller accounted for 97.82% of elapsed time over all device timings, dropping to 96.02% in the fourth run. Using caller time left the same five pooled leads and a score of 0.924×. This check does not remove contention between applications.
+
+On the [69 server cases](rank/server.csv) within the harness limit, COB led **44 of 69**, up from four. It beat the previous version on 64, averaging 1.338× the throughput. The fastest rival per shape still had a small advantage. COB scored **0.993×** with equal weight per shape and **0.987×** by total time. The caller clock gave the same 44 leads. [Per-seed results and paired intervals](rank/server-stability.csv)
+
+| Server products | COB leads | COB vs fastest rival | COB vs previous |
+|---|---:|---:|---:|
+| Regular matrices | 38/44 | 1.031× | 1.055× |
+| Few rows | 3/4 | 1.050× | 3.379× |
+| One column | 3/7 | 0.950× | 1.152× |
+| Two or four columns | 0/14 | 0.887× | 2.334× |
+
+The largest gap was at 8,448 × 2 × 2,816. COB took 1.95 ms, down from 3.20 ms. Its paired throughput was 78.1% of OpenBLAS. The regular matrix losses included several products with 6,000 columns, where MaxMulSK still led. Six additional server products have depth 500,000 and were checked for accuracy separately.
+
 ## Method and scope
 
 The [protocol and three lists](https://github.com/Milian0402/consequence_of_boredom_and_curiosity/tree/c674894/tools/apple-rank) predate the optimizations. Development used the public shapes. The confirmation and edge lists were withheld from tuning. The measured build is [8dd7d09](https://github.com/Milian0402/consequence_of_boredom_and_curiosity/commit/8dd7d095aba8e04664c9fd8759e6e0b525a4211d), compared with [a13b6bb](https://github.com/Milian0402/consequence_of_boredom_and_curiosity/commit/a13b6bb50545aa37afce30c903b111c7d2b24d71). The COB binaries use the standalone public function. No external BLAS or worker pool is linked into that function.
@@ -106,7 +145,13 @@ The 0.002 limit is an empirical test on the inputs here. The sample-based choice
 - [Guard pages](rank/guards.txt) check 322 cases, with three more on a 64 KiB caller stack. At 6,656 square, [rejecting the larger allocation](rank/retry.txt) forced the one-level retry. It reproduced every one of the 44,302,336 expected values.
 - At 4,096 square, temporary workspace fell from 28 MiB to 20 MiB. At 9,344 square, two levels raise it from 105.5 MiB to 277.1 MiB. A one-level retry there takes 49.0 MiB. The input and output buffers are additional.
 
-Two patterns need particular care. If A puts most of its weight in the second half of a dot and B puts it in the first, the sampled cosine can be small while quadrant sums lose significant digits. Also, a failed scratch allocation can change the choice of summation order. The stress cases above do not establish accuracy under those conditions.
+### What the original stress test missed
+
+A later [775-case test](../../../tools/apple-pairs/rounding.py) repeats the same dot product across a full output. The reference multiplies the FP32 operands in binary64, then uses Python’s `math.fsum` to sum them. [24 cases](checks/rounding-initial.csv) exceeded 0.002 in the first optimized build, compared with 216 for the earlier version. The worst error was 0.078125. Failures occurred on nearly constant products, alternating signs and inputs whose large entries occur at different depth positions.
+
+For example, set every row of A to 1,280 ones followed by 1,280 zeros and every column of B to 1,280 copies of 2⁻¹⁵ followed by 1,280 ones. The dot is exactly 0.0390625. Some entries of the 2,560 square came back as −0.0078125. A small full-dot cosine can hide rounding in large terms that later cancel.
+
+[Injected allocation failures](checks/fault-initial.txt) also showed that rejecting workspace for a guarded calculation could send it back into the ordinary path. The [compact guard-page test](../../../tools/apple-pairs/bounds.c) passed [8,388 products](checks/bounds-initial.txt) on a 64 KiB stack.
 
 ## Offline replay
 
@@ -115,7 +160,8 @@ From the repository root, run the following with Python 3.9 or later.
 ```sh
 audit=docs/audits/2026-12-13-apple
 python3 "$audit/verify.py"
-for panel in public unseen edges rotating; do
+python3 "$audit/timing.py" "$audit/rank" public unseen edges --per-seed
+for panel in public unseen edges rotating large compact device server; do
     python3 tools/apple-rank/score.py "$panel" "$audit/rank"
     python3 tools/apple-rank/sensitivity.py "$panel" "$audit/rank"
 done
@@ -123,4 +169,4 @@ done
 
 [The independent checker](verify.py) uses the standard library. It checks the [file hashes](SHA256SUMS), reconstructs each time ratio from the compressed timing records and checks the published tables, CPU use and errors. The two original scorers also validate the order and batch counts and reproduce the intervals. [The plot script](figure.py) uses Matplotlib.
 
-For new measurements see the [build and run instructions](../../../tools/apple-rank/README.md). The [compiler options](checks/compile.txt), [binary hashes](rank/binaries.sha256), [measurement code hashes](rank/protocol.sha256) and [test script](checks/test.sh) identify the local setup. The eight measurement lists include controls outside the three ranking panels. Each control is reported separately.
+For new measurements see the [build and run instructions](../../../tools/apple-rank/README.md). The [compiler options](checks/compile.txt), [binary hashes](rank/binaries.sha256), [measurement code hashes](rank/protocol.sha256) [test script](checks/test.sh) and [test results](checks/tests.txt) identify the local setup. The eight measurement lists include controls outside the three ranking panels. Each control is reported separately.
