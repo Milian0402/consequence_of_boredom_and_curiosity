@@ -78,13 +78,52 @@ __attribute__((always_inline)) static inline void cob_sme_pack_columns(const flo
     }
 }
 
+/* Read four rows of each of the four adjacent ZA tiles into consecutive
+   groups of registers. SME2 can store each complete row with one strided
+   register list. Bind the inputs individually so the compiler sees the
+   ZA dependencies without copying each row into four adjacent registers.
+   Use non-temporal stores only for one-pass output, never partial sums. */
 __attribute__((always_inline)) static inline void
-cob_sme_finish_tile(float *c, size_t ldc, size_t rows, size_t cols,
-                    bool first) __arm_streaming __arm_inout("za")
+cob_sme_stream_store(float *c, size_t ldc) __arm_streaming __arm_in("za")
+{
+#pragma clang loop unroll(full)
+    for (uint32_t r = 0; r < 16; r += 4) {
+#define COB_BIND(reg, v, lane) register svfloat32_t v##reg __asm__("z" #reg) = svget4_f32(v, lane)
+#define COB_BIND_TILE(tile, x, a, b, d, e)                                                         \
+    svfloat32x4_t x = svread_hor_za32_f32_vg4(tile, r);                                            \
+    COB_BIND(a, x, 0);                                                                             \
+    COB_BIND(b, x, 1);                                                                             \
+    COB_BIND(d, x, 2);                                                                             \
+    COB_BIND(e, x, 3)
+        COB_BIND_TILE(0, v, 16, 17, 18, 19);
+        COB_BIND_TILE(1, w, 20, 21, 22, 23);
+        COB_BIND_TILE(2, x, 24, 25, 26, 27);
+        COB_BIND_TILE(3, y, 28, 29, 30, 31);
+#undef COB_BIND_TILE
+#undef COB_BIND
+        __asm__ volatile(
+            "ptrue pn8.s\n\t"
+            "stnt1w {z16.s, z20.s, z24.s, z28.s}, pn8, [%0]\n\t"
+            "stnt1w {z17.s, z21.s, z25.s, z29.s}, pn8, [%0, %1, lsl #2]\n\t"
+            "stnt1w {z18.s, z22.s, z26.s, z30.s}, pn8, [%0, %2, lsl #2]\n\t"
+            "stnt1w {z19.s, z23.s, z27.s, z31.s}, pn8, [%0, %3, lsl #2]" ::"r"(c + r * ldc),
+            "r"(ldc), "r"(ldc * 2), "r"(ldc * 3), "w"(v16), "w"(v17), "w"(v18), "w"(v19), "w"(w20),
+            "w"(w21), "w"(w22), "w"(w23), "w"(x24), "w"(x25), "w"(x26), "w"(x27), "w"(y28),
+            "w"(y29), "w"(y30), "w"(y31)
+            : "memory", "p8");
+    }
+}
+
+__attribute__((always_inline)) static inline void
+cob_sme_finish_tile(float *c, size_t ldc, size_t rows, size_t cols, bool first,
+                    bool stream) __arm_streaming __arm_inout("za")
 {
     if (rows == 16 && cols == 64) {
         if (!first) add_c_into_za(c, ldc);
-        store_za(c, ldc);
+        if (stream)
+            cob_sme_stream_store(c, ldc);
+        else
+            store_za(c, ldc);
     } else {
         cob_sme_write_short_c((int)rows, (int)cols, c, (int)ldc, first);
     }
@@ -162,7 +201,8 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_stream(size_t m, size
                         } else {
                             micro_kernel_1x4(left, right, depth);
                         }
-                        cob_sme_finish_tile(out, ldc, min_size(16, m - i), w, t == 0);
+                        cob_sme_finish_tile(out, ldc, min_size(16, m - i), w, t == 0,
+                                            k <= kc && k <= 1024);
                     }
                 }
             }
@@ -452,7 +492,7 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_direct_rows(
                     cob_sme_direct_next(k, ap, b, ldb, a + (i + 16) * lda, lda);
                 else
                     cob_sme_short_k_tile((int)k, ap, b + j, ldb, live);
-                cob_sme_finish_tile(out, ldc, height, width, t == 0);
+                cob_sme_finish_tile(out, ldc, height, width, t == 0, depth <= kc);
             }
         }
     }
@@ -482,7 +522,7 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_resident(size_t m, si
             const size_t width = min_size(64, n - j);
             if (width == 64) {
                 cob_wide_first((int)k, ap, b + j, (int)ldb, svptrue_c32(), bp + j * kc, true);
-                store_za(c + j, ldc);
+                cob_sme_stream_store(c + j, ldc);
             } else {
                 cob_wide_first((int)k, ap, b + j, (int)ldb, svwhilelt_c32_u64(0, width, 4),
                                bp + j * kc, false);
@@ -510,10 +550,7 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_resident(size_t m, si
                 continue;
             } else
                 micro_kernel_1x4(left, bp + j * kc, k);
-            if (height == 16 && width == 64)
-                store_za(out, ldc);
-            else
-                cob_sme_write_short_c((int)height, (int)width, out, (int)ldc, 1);
+            cob_sme_finish_tile(out, ldc, height, width, true, k <= 1024);
         }
     }
     return 1;
@@ -594,7 +631,8 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_rows(size_t m, size_t
                         } else {
                             micro_kernel_1x4(left, right, depth);
                         }
-                        cob_sme_finish_tile(out, ldc, min_size(16, height - i), w, t == 0);
+                        cob_sme_finish_tile(out, ldc, min_size(16, height - i), w, t == 0,
+                                            k <= kc && k <= 1024);
                     }
                 }
                 float *tmp = ap;
