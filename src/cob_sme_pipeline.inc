@@ -439,10 +439,14 @@ COB_SME_INLINE void cob_sme_advance_a(const float *ap, const float *bp, size_t d
 COB_SME_INLINE void cob_sme_direct_next(size_t k, float *ap, const float *b, int ldb,
                                         const float *a, int lda) __arm_streaming __arm_inout("za")
 {
-    for (size_t p = 0; p < k; p += 16) {
-        const size_t count = min_size(16, k - p);
+    size_t p = 0;
+    for (; p + 16 <= k; p += 16) {
+        cob_sme_short_k_tile(16, ap + p * 16, b + p * ldb, ldb, svptrue_c32());
+        cob_sme_transpose(ap + p * 16, a + p, lda, svptrue_b32());
+    }
+    if (p < k) {
         const svbool_t live = svwhilelt_b32_u64(p, k);
-        cob_sme_short_k_tile((int)count, ap + p * 16, b + p * ldb, ldb, svptrue_c32());
+        cob_sme_short_k_tile((int)(k - p), ap + p * 16, b + p * ldb, ldb, svptrue_c32());
         cob_sme_transpose(ap + p * 16, a + p, lda, live);
     }
 }
