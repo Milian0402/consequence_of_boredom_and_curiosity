@@ -4369,7 +4369,7 @@ static int cob_sme_try_fused(int m, int n, int k, const float *a, int lda,
 static int cob_sgemm_try_sme_classical(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc)
 {
-    if (m < 17 || n < 16 || k < 8 || !cob_apple_sme2p1_available()) return 0;
+    if (m < 17 || n < 2 || k < 1 || !cob_apple_sme2p1_available()) return 0;
     const size_t c_span = (size_t)(m - 1) * ldc + n;
     if (cob_f32_ranges_overlap(c, c_span, a, (size_t)(m - 1) * lda + k) ||
         cob_f32_ranges_overlap(c, c_span, b, (size_t)(k - 1) * ldb + n)) return 0;
@@ -4460,7 +4460,12 @@ void cob_sgemm_rowmajor_base(
     }
 #endif
 #if defined(COB_USE_SKINNY_GEMM)
-    if (m >= COB_SKINNY_MIN_ROWS && m <= COB_SKINNY_GEMM_MAX_ROWS && n >= 256 && k >= 64 &&
+    if (m >= COB_SKINNY_MIN_ROWS && m <= COB_SKINNY_GEMM_MAX_ROWS &&
+#if defined(COB_USE_SME_FEW_ROWS)
+        n >= 2 && k >= 1 &&
+#else
+        n >= 256 && k >= 64 &&
+#endif
         a && b && c && lda >= k && ldb >= n && ldc >= n &&
 #if defined(COB_USE_X86_SIMD)
         __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&

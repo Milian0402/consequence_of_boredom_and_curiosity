@@ -977,7 +977,7 @@ int cob_sgemm_sme_few_rows(int m, int n, int k, const float* a, int lda,
         cob_sme_vector_rows(3, n, k, a, lda, b, ldb, c, ldc);
     } else if (m == 4) {
         cob_sme_vector_rows(4, n, k, a, lda, b, ldb, c, ldc);
-    } else if (m >= 8) {
+    } else if (m >= 8 || n < 4096) {
         cob_sme_transposed_short_rows(m, n, k, a, lda, b, ldb, c, ldc);
     } else {
         cob_sme_outer_rows(m, n, k, a, lda, b, ldb, c, ldc);
@@ -1134,7 +1134,6 @@ typedef struct {
     size_t m, n, k, kc, nc, lda, ldb, ldc;
     float* packed_a;
     float* packed_b;
-    float* product;
 } FusedWorkspace;
 
 #ifndef COB_FUSED_MC
@@ -1180,6 +1179,10 @@ static int fused_tiles(FusedWorkspace* w, const float* a, const float* b, float*
     const float *a11 = a, *a12 = a + k, *a21 = a + m*w->lda, *a22 = a21 + k;
     const float *b11 = b, *b12 = b + n, *b21 = b + k*w->ldb, *b22 = b21 + n;
     float *c11 = c, *c12 = c + n, *c21 = c + m*ldc, *c22 = c21 + n;
+    /* M1 through M4 have only three independent contributions. Keep
+       S14 = M1 + M4 in C11, S24 = M2 + M4 in C21 and M3 in C12.
+       This frees C22 for M5, avoiding a full half-size product buffer.
+       Recover M1 - M2 as S14 - S24 before the last two products. */
     fused_product(w, a21, a22, 1, b11, NULL, 0, c21, ldc, false);
     fused_product(w, a11, NULL, 0, b12, b22, -1, c12, ldc, false);
     fused_product(w, a22, NULL, 0, b21, b11, -1, c11, ldc, false);
@@ -1189,20 +1192,21 @@ static int fused_tiles(FusedWorkspace* w, const float* a, const float* b, float*
             const svbool_t pg = svwhilelt_b32_u64(j, n);
             size_t pos = i*ldc + j;
             svfloat32_t m1 = svld1_f32(pg, c22+pos), m2 = svld1_f32(pg, c21+pos);
-            svfloat32_t m3 = svld1_f32(pg, c12+pos), m4 = svld1_f32(pg, c11+pos);
+            svfloat32_t m4 = svld1_f32(pg, c11+pos);
             svst1_f32(pg, c11+pos, svadd_f32_x(pg, m1, m4));
             svst1_f32(pg, c21+pos, svadd_f32_x(pg, m2, m4));
-            svst1_f32(pg, c22+pos, svadd_f32_x(pg, svsub_f32_x(pg, m1, m2), m3));
         }
     }
-    fused_product(w, a11, a12, 1, b22, NULL, 0, w->product, n, false);
+    fused_product(w, a11, a12, 1, b22, NULL, 0, c22, ldc, false);
     for (size_t i = 0; i < m; ++i) {
         for (size_t j = 0; j < n; j += 16) {
             const svbool_t pg = svwhilelt_b32_u64(j, n);
             size_t pos = i*ldc+j;
-            svfloat32_t m5 = svld1_f32(pg, w->product+i*n+j);
-            svst1_f32(pg, c11+pos, svsub_f32_x(pg, svld1_f32(pg, c11+pos), m5));
-            svst1_f32(pg, c12+pos, svadd_f32_x(pg, svld1_f32(pg, c12+pos), m5));
+            svfloat32_t s14 = svld1_f32(pg, c11+pos), s24 = svld1_f32(pg, c21+pos);
+            svfloat32_t m3 = svld1_f32(pg, c12+pos), m5 = svld1_f32(pg, c22+pos);
+            svst1_f32(pg, c11+pos, svsub_f32_x(pg, s14, m5));
+            svst1_f32(pg, c12+pos, svadd_f32_x(pg, m3, m5));
+            svst1_f32(pg, c22+pos, svadd_f32_x(pg, svsub_f32_x(pg, s14, s24), m3));
         }
     }
     fused_product(w, a21, a11, -1, b11, b12, 1, c22, ldc, true);
@@ -1211,10 +1215,10 @@ static int fused_tiles(FusedWorkspace* w, const float* a, const float* b, float*
 }
 
 #ifndef COB_FUSED_KC
-#define COB_FUSED_KC 1536
+#define COB_FUSED_KC 1024
 #endif
 #ifndef COB_FUSED_NC
-#define COB_FUSED_NC 1536
+#define COB_FUSED_NC 1024
 #endif
 #if COB_FUSED_MC < 16 || COB_FUSED_MC % 16 || COB_FUSED_NC < 64 || COB_FUSED_NC % 64 || \
     COB_FUSED_KC < 64 || COB_FUSED_KC % 64
@@ -1227,13 +1231,16 @@ int cob_sgemm_sme_fused_tiles(int rows, int cols, int depth, const float* a, int
     if (rows < 32 || cols < 32 || depth < 128 || rows > 16384 || cols > 16384 ||
         depth > 32768 || rows%2 || cols%2 || depth%2) return 0;
     const size_t m = rows/2, n = cols/2, k = depth/2;
-    const size_t kc = min_size((k+63)/64*64, COB_FUSED_KC);
-    const size_t nc = min_size((n+63)/64*64, COB_FUSED_NC);
-    const size_t packed_a = (m+15)/16*16*kc, packed_b = nc*kc, output = (m*n+15)/16*16;
-    float* workspace = aligned_alloc(64, (packed_a + packed_b + output) * sizeof(float));
+    /* Balance the last two blocks instead of ending on a narrow panel. */
+    const size_t kparts = (k+COB_FUSED_KC-1)/COB_FUSED_KC;
+    const size_t kc = (k+64*kparts-1)/(64*kparts)*64;
+    const size_t nparts = (n+COB_FUSED_NC-1)/COB_FUSED_NC;
+    const size_t nc = (n+64*nparts-1)/(64*nparts)*64;
+    const size_t packed_a = (m+15)/16*16*kc, packed_b = nc*kc;
+    float* workspace = aligned_alloc(64, (packed_a + packed_b) * sizeof(float));
     if (!workspace) return 0;
     FusedWorkspace w = {m, n, k, kc, nc, (size_t)lda, (size_t)ldb, (size_t)ldc,
-                        workspace, workspace + packed_a, workspace + packed_a + packed_b};
+                        workspace, workspace + packed_a};
     int ok = fused_tiles(&w, a, b, c);
     free(workspace);
     return ok;
@@ -1823,12 +1830,14 @@ int cob_sgemm_sme_medium_wide(int m, int n, int k, const float *a, int lda,
 int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc, int max_depth)
 {
+    if (m >= 17 && n <= 32)
+        return cob_sme_narrow(m, n, k, a, lda, b, ldb, c, ldc);
     if (m >= 17 && k <= 512 &&
         ((k <= 64 && (size_t)n*k <= 256*1024) || n <= 448 ||
          (n <= 1024 && (m <= 128 || k <= 192)) || (n <= 2048 && (k <= 64 || m <= 32))))
         return cob_sme_direct_rows(m, n, k, a, lda, b, ldb, c, ldc);
-    if (m >= 32 && n >= 128 && n <= 1536 && k >= 128 && k <= max_depth &&
-        n * k <= 768 * 1024 && (m < 256 || n <= 768))
+    if (m >= 32 && n >= 128 && k >= 128 && k <= max_depth &&
+        (m >= 256 || n <= 3*m) && (n <= 2048 || (m >= 1024 && k >= 1024)))
         return cob_sme_resident_b(m, n, k, a, lda, b, ldb, c, ldc);
     if (m >= 17 && m <= 512 && n >= 256 && k >= 64 &&
         (m < 256 || n >= 2*m))
