@@ -541,10 +541,12 @@ void pf_next_a(PfCursor* c, const float* A, size_t lda, size_t M, size_t K, size
     pf_set(c, A + r0 * lda + k0, lda, rows, min_size(Kc, K - k0), tiles);
 }
 
-// Computes the Mc block at row mm against the packed Nc block, in the same
-// tile order as the original driver (64-column panel outer, 16-row panel
-// inner) with the same ZA zeroing and the same full/edge writeback, so C is
-// bit-identical. packed_A / packed_B must already hold this block.
+static void cob_sme_packed_strip(const float* ap, const float* bp, size_t depth,
+    float* c, size_t ldc, size_t rows, size_t cols, bool first)
+    __arm_streaming __arm_inout("za");
+
+// Packed Mc against Nc. A narrow final panel can split the reduction
+// across ZA tiles. Full tiles retain the original arithmetic order.
 __attribute__((always_inline)) static inline
 void compute_block(float* C, size_t N, size_t mm, size_t mcl,
                    size_t nn, size_t ncl, size_t kcl, bool first_k,
@@ -568,6 +570,10 @@ void compute_block(float* C, size_t N, size_t mm, size_t mcl,
                     prefetch_c_tile(C + (mm + nir) * N + (nn + nnr), N);
             }
             pf_issue(pfa);
+            if (cols <= 32) {
+                cob_sme_packed_strip(pA, pB, kcl, dstC, N, rows, cols, first_k);
+                continue;
+            }
             micro_kernel_1x4(pA, pB, kcl);
 
             if (full) {
@@ -1881,7 +1887,8 @@ int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
         return cob_sme_direct_rows(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
     /* A is consumed many times on wide products. Pack it once when
        the full depth fits in one slice and bounds the workspace. */
-    if (m > 512 && m <= 4096 && n >= 3072 && n >= m && k >= 128 && k <= max_depth)
+    if (m >= 256 && m <= 4096 && n >= 1024 && k >= 128 && k <= max_depth &&
+        (n >= 3*m || (n >= m && (n >= 3072 || (size_t)n*k >= 3*1024*1024))))
         return cob_sme_stream_columns(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
     if (m >= 32 && n >= 128 && k >= 128 && k <= max_depth &&
         (m >= 256 || n <= 3*m) && (n <= 2048 || (m >= 1024 && k >= 1024)))

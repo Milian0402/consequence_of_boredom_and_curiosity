@@ -107,6 +107,9 @@ int main(void)
         return EXIT_SUCCESS;
     }
     const int cases[][3] = {
+        {512, 2048, 512},  {1024, 1024, 1024}, {1025, 1473, 1539}, {768, 3136, 1665},
+        {369, 896, 1321},  {512, 801, 1479},   {512, 481, 1913},   {445, 1055, 2115},
+        {515, 1025, 2333}, {641, 1040, 2047},  {190, 545, 889},    {208, 1041, 2476},
         {1, 1, 64},        {2, 1, 69},         {4, 1, 79},        {7, 1, 127},
         {8, 1, 129},       {12, 1, 301},       {15, 1, 1537},     {16, 1, 513},
         {31, 1, 63},       {32, 1, 255},       {256, 1, 129},     {255, 1, 4099},
@@ -165,9 +168,10 @@ int main(void)
         return EXIT_FAILURE;
     /* Exercise the fused leaf directly as well as the public selection.
        Odd-sized quadrants, separate strides and more than one K and N block. */
-    if (!check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
+    if (!check(130, 192, 3072, 1, FUSED) || !check(374, 416, 3074, 0, FUSED) ||
+        !check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 14);
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 16);
     return EXIT_SUCCESS;
 }

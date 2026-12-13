@@ -141,6 +141,11 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_stream(size_t m, size
                         float *out = c + i * ldc + col + j;
                         if (t && i + 32 <= m && w == 64) prefetch_c_tile(out + 16 * ldc, ldc);
                         svzero_za();
+                        if (w <= 32) {
+                            cob_sme_packed_strip(left, right, depth, out, ldc, min_size(16, m - i),
+                                                 w, t == 0);
+                            continue;
+                        }
                         if (future && i < rate * 16) {
                             const size_t offset = (j / 64 * rate + i / 16) * span;
                             const float *in = future + offset * ldb;
@@ -356,6 +361,18 @@ cob_sme_last_strip(size_t k, const float *ap, const float *b, size_t ldb, float 
     cob_sme_reduce_narrow(c, ldc, height, width, bands == 2, add);
 }
 
+/* The packed B panel has a fixed stride and valid padding. Use the
+   spare tiles for independent partial sums on the last 1..32 columns. */
+__attribute__((noinline)) static void
+cob_sme_packed_strip(const float *ap, const float *bp, size_t depth, float *c, size_t ldc,
+                     size_t rows, size_t cols, bool first) __arm_streaming __arm_inout("za")
+{
+    if (cols <= 16)
+        cob_sme_last_strip(depth, ap, bp, 64, c, ldc, rows, cols, 1, !first);
+    else
+        cob_sme_last_strip(depth, ap, bp, 64, c, ldc, rows, cols, 2, !first);
+}
+
 /* The first pair of 64-column tiles splits the pack for the next chunk
    of A. Each tile computes 32 depth steps per 16 transposed columns. */
 __attribute__((always_inline)) static inline void
@@ -476,14 +493,21 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_resident(size_t m, si
         float *next = ap + (16 - i % 32) * kc;
         const size_t height = min_size(16, m - i);
         if (height < 16) pack_A_block(a, lda, i, height, 0, k, kc, left, scratch);
-        for (size_t j = 0; j < n; j += 64) {
+        /* Walk a large B panel in opposite directions on alternate
+           row tiles. The first columns needed are still hot in cache. */
+        const bool backwards = !initial && i % 32 != 0;
+        for (size_t offset = 0; offset < n; offset += 64) {
+            const size_t j = backwards ? (n - 1) / 64 * 64 - offset : offset;
             const size_t width = min_size(64, n - j);
-            svzero_za();
-            if (m - i >= 32 && j < 128)
-                cob_sme_advance_a(left, bp + j * kc, k, a + (i + 16) * lda, lda, next, j != 0);
-            else
-                micro_kernel_1x4(left, bp + j * kc, k);
             float *out = c + i * ldc + j;
+            svzero_za();
+            if (m - i >= 32 && offset < 128)
+                cob_sme_advance_a(left, bp + j * kc, k, a + (i + 16) * lda, lda, next, offset != 0);
+            else if (width <= 32) {
+                cob_sme_packed_strip(left, bp + j * kc, k, out, ldc, height, width, true);
+                continue;
+            } else
+                micro_kernel_1x4(left, bp + j * kc, k);
             if (height == 16 && width == 64)
                 store_za(out, ldc);
             else
@@ -555,6 +579,10 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_rows(size_t m, size_t
                         if (advance && j < 128) {
                             cob_sme_advance_a(left, right, depth, a + (row + 64 + i) * lda + t, lda,
                                               next_a + i * kc, j != 0);
+                        } else if (w <= 32) {
+                            cob_sme_packed_strip(left, right, depth, out, ldc,
+                                                 min_size(16, height - i), w, t == 0);
+                            continue;
                         } else if (future && m - row == 64) {
                             size_t group = j / 256 * 256;
                             size_t skip = (j % 256 / 64 * 4 + i / 16) * (depth / 16);
