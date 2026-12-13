@@ -19,3 +19,15 @@ Compare the follow-up library with the original measured one, MaxMulSK and upstr
 Use the same [executable](../apple-rank/bench.cpp), accuracy limit, one-thread controls and [paired time ratios](../apple-rank/score.py) as the initial ranking. Use seeds 39019, 40528, 48907 and 51732, reversing the list for even seeds. Each seed runs one balanced cycle. On the largest products one call is already longer than the target. For very small products the harness caps a batch at 65,536 calls.
 
 Report every measured panel separately. The selected rivals cover different subsets of the original field. Avoid combining a tiny product and a many-second multiply into one headline score.
+
+## Run and replay
+
+Build the [original field](../apple-rank/README.md) at the initial commit in `build/initial` and again at the follow-up commit in `build/followup`. Both runs must use the same toolchain and benchmark executable. The comparison uses the rivals from the follow-up build. It calls the original version's `cob.dylib` under the name `base`.
+
+```sh
+python3 tools/apple-pairs/test_recheck.py
+python3 tools/apple-pairs/recheck.py build/geometry --build build/followup --earlier build/initial --table
+python3 tools/apple-pairs/recheck.py build/geometry
+```
+
+Add `--panel NAME` to select one group. Replaying a group regenerates the sizes and verifies the exact timing order, accuracy and CPU use. A measurement can resume across completed compressed seed files. An incomplete uncompressed file stops the run for inspection.
