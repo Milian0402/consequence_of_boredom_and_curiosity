@@ -1,0 +1,115 @@
+/* Compact panels placed immediately before or after a protected page.
+   Unlike the per-row guard test, these strides reach the compact kernels. */
+#include "cob_gemm.h"
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+struct storage {
+    unsigned char *start;
+    float *data;
+    size_t bytes;
+};
+
+static struct storage allocate(size_t count, int left)
+{
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t bytes = ((count * sizeof(float) + page - 1) / page) * page;
+    unsigned char *mem = mmap(NULL, bytes + 2 * page, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (mem == MAP_FAILED || mprotect(mem + page, bytes, PROT_READ | PROT_WRITE)) {
+        perror("guarded allocation");
+        exit(EXIT_FAILURE);
+    }
+    float *data = left ? (float *)(mem + page) : (float *)(mem + page + bytes) - count;
+    return (struct storage){mem, data, bytes + 2 * page};
+}
+
+static void release(struct storage s)
+{
+    if (munmap(s.start, s.bytes)) {
+        perror("munmap");
+        exit(EXIT_FAILURE);
+    }
+}
+
+/* Dyadic inputs keep each dot exact in both FP32 and FP64. */
+static float sample(int i, int d)
+{
+    return (float)((d * (i + 1) + d / 11 + i * 13 + 19) % 31 - 15) / 32.f;
+}
+
+static int cases;
+static void check(int m, int n, int k)
+{
+    double values[5][7] = {{0}};
+    for (int p = 0; p < k; ++p)
+        for (int r = 0; r < 5; ++r)
+            for (int s = 0; s < 7; ++s) values[r][s] += sample(r, p) * sample(s + 5, k - 1 - p);
+    for (int left = 0; left < 2; ++left) {
+        struct storage a = allocate((size_t)m * k, left);
+        struct storage b = allocate((size_t)k * n, left);
+        struct storage c = allocate((size_t)m * n, left);
+        for (int i = 0; i < m; ++i)
+            for (int p = 0; p < k; ++p) a.data[i * k + p] = sample(i % 5, p);
+        for (int p = 0; p < k; ++p)
+            for (int j = 0; j < n; ++j) b.data[p * n + j] = sample(j % 7 + 5, k - 1 - p);
+        for (int i = 0; i < m * n; ++i) c.data[i] = NAN;
+        cob_sgemm_rowmajor(m, n, k, a.data, k, b.data, n, c.data, n);
+        for (int i = 0; i < m; ++i)
+            for (int j = 0; j < n; ++j)
+                if (c.data[i * n + j] != values[i % 5][j % 7]) {
+                    fprintf(stderr, "%d x %d x %d left %d [%d,%d] got %g expected %g\n", m, n, k,
+                            left, i, j, c.data[i * n + j], values[i % 5][j % 7]);
+                    exit(EXIT_FAILURE);
+                }
+        release(a);
+        release(b);
+        release(c);
+        ++cases;
+    }
+}
+
+static void *boundaries(void *unused)
+{
+    (void)unused;
+    int ks[] = {1,   2,   4,   6,   15,   17,   31,   32,   63,   64,   65,   127,  128,  191, 192,
+                257, 512, 513, 768, 1024, 1216, 2047, 2048, 2049, 2741, 4095, 4096, 4097, 8195};
+    int ms[] = {1, 3, 5, 8, 15, 16, 17, 23, 31, 32, 48, 65, 79, 128};
+    for (size_t t = 0; t < sizeof(ks) / sizeof(*ks); ++t)
+        for (int n = 1; n <= 5; ++n)
+            for (size_t i = 0; i < sizeof(ms) / sizeof(*ms); ++i) check(ms[i], n, ks[t]);
+    for (int m = 1; m <= 32; ++m)
+        for (int n = 1; n <= 32; ++n) {
+            check(m, n, 1 + (m + n) % 6);
+            check(m, n, 7 + (n * 31 + m * 11) % 25);
+        }
+    for (int m = 1; m <= 16; ++m)
+        for (int n = 63; n <= 257; n += 32) check(m, n, 513 + (m * 347 + n) % 1537);
+    check(32, 32, 32);
+    check(112, 448, 24448);
+    check(75, 387, 1301);
+    check(177, 268, 2371);
+    return NULL;
+}
+
+int main(void)
+{
+    int sme = 0;
+    size_t size = sizeof(sme);
+    if (sysctlbyname("hw.optional.arm.FEAT_SME2p1", &sme, &size, NULL, 0) || !sme)
+        return EXIT_FAILURE;
+    pthread_attr_t attr;
+    pthread_t thread;
+    if (pthread_attr_init(&attr) || pthread_attr_setstacksize(&attr, 65536) ||
+        pthread_create(&thread, &attr, boundaries, NULL) || pthread_join(thread, NULL) ||
+        pthread_attr_destroy(&attr)) {
+        fputs("Could not run stack test\n", stderr);
+        return EXIT_FAILURE;
+    }
+    printf("Compact guards passed %d products on a 64 KiB caller stack\n", cases);
+    return EXIT_SUCCESS;
+}

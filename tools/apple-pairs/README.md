@@ -20,3 +20,34 @@ python3 tools/apple-pairs/pairs.py score build/pairs --table build/pairs/scores.
 ```
 
 Scoring uses Python's standard library. The `score` command works with either the original `blocks.csv` or its gzip-compressed copy. The result directory includes the binary checksums, build revisions and the hashes of the runner and shape list.
+
+## First call
+
+[The first-call test](first.cpp) measures a different cost. Each observation starts in a new process. It loads one library, sets its threading policy, fills fresh matrices, and times exactly one product. It then verifies every element against FP64, both inputs, allocation boundaries and any generated kernel. Library loading, input generation and the reference calculation are outside timing. First-use work done inside the multiply, including LIBXSMM code generation, is charged to that call. Both LIBXSMM variants start without a cached function. Filesystem caches, CPU temperature and frequency remain under system control.
+
+There are 16 distinct seeds, each with a separate process for each of the 16 entries on 35 public shapes. The run balances method positions and immediate predecessors within each shape. Pair times by shape and seed, take the median ratio for each rival, then select the smallest external ratio per shape before calculating the geometric mean. For each method the total process CPU time must be within 2% of the caller CPU time. The same check per shape allows an additional two microseconds per process for the clock reads and resolution. A 256-square product can take only a few tens of microseconds.
+
+Run separately from both other measurements. This creates a separate executable named `first` in the build directory.
+
+```sh
+python3 tools/apple-pairs/first.py run build/first-results --build build/field --table build/first-results/scores.csv
+python3 tools/apple-pairs/first.py score build/first-results
+```
+
+## Rounding and allocation failures
+
+A separate [accuracy check](rounding.py) repeats a row and a column over a full product. All outputs have a common reference. Each reference multiplication is exact in binary64 and Python's `math.fsum` sums the terms. The minimum and maximum cover every output element. It tests short sums close to a rounding boundary, inputs with little overlap in their nonzero terms, and alternating bands of different signs and magnitudes. NumPy supplies storage and repeatable FP32 inputs.
+
+[The allocation check](fault.c) injects failures at specific workspace requests. It includes a multiply that has already written a partial result. The public function must recompute the full output, preserve stride padding and meet the same absolute-error limit. The fault test builds from source and needs an Apple processor with SME2.1.
+
+```sh
+python3 tools/apple-pairs/rounding.py build/followup --earlier build/initial > build/rounding.csv
+bash tools/apple-pairs/fault.sh . build/test-fault
+```
+
+[Compact guard pages](bounds.c) check for reads and writes past an array boundary. Each case is placed once at the beginning and once at the end of writable memory. All operands have compact row strides. The caller runs on a 64 KiB stack.
+
+```sh
+cc -std=c11 -O3 -D_DARWIN_C_SOURCE -Iinclude tools/apple-pairs/bounds.c build/followup/cob.dylib -o build/bounds
+(cd build/followup && ../bounds)
+```
