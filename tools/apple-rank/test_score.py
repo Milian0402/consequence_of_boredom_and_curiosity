@@ -68,12 +68,13 @@ class TestReplay(unittest.TestCase):
                     with gzip.open(folder / f"test-{seed}.csv.gz", "wt") as dest:
                         writer = csv.writer(dest)
                         writer.writerow("family m n k seed round position name batch us error "
-                                        "process_us thread_us copies rms".split())
+                                        "process_us thread_us copies rms jit_bytes".split())
                         for r in range(score.ROUNDS):
                             seq = shifts if seed % 2 else shifts[::-1]
                             for pos, shift in enumerate(seq):
                                 name = names[(r + seed + shift) % len(names)]
-                                row = ["square", 256, 256, 256, seed, r, pos, name, 238, 1, 0, 1, 1, 1, 0]
+                                row = ["square", 256, 256, 256, seed, r, pos, name, 238, 1, 0, 1, 1, 1, 0,
+                                       1256 if name in score.JIT else 0]
                                 if change and not (r or pos):
                                     if change[0] is None:
                                         continue
@@ -85,7 +86,7 @@ class TestReplay(unittest.TestCase):
                 timings, _, _, _ = score.load("test", folder)
                 self.assertEqual(len(timings), 1)
                 for change in [(None, None), (6, 1), (7, "missing"), (8, 237),
-                               (9, "nan"), (10, .003), (11, 500), (13, 3), (14, .001), (14, "nan")]:
+                               (9, "nan"), (10, .003), (11, 500), (13, 3), (14, .001), (14, "nan"), (15, 42)]:
                     write(4, change)
                     with self.assertRaises(ValueError):
                         score.load("test", folder)

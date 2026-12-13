@@ -10,7 +10,8 @@ from pathlib import Path
 from statistics import geometric_mean, median
 
 HERE = Path(__file__).resolve().parent
-PEERS = ("maxmul", "mp", "apple", "eigen", "fixed", "elastic", "openblas", "ulm", "blis", "brew")
+JIT = ("xsmm", "cached")
+PEERS = ("maxmul", "mp", "apple", "eigen", "fixed", "elastic", "openblas", "ulm", "blis", "brew") + JIT
 METHODS = ("cob", "base") + PEERS
 SEEDS = (2309, 4218, 6637, 8716)
 ROUNDS = len(METHODS)
@@ -78,7 +79,10 @@ def load(panel, folder):
                         require(0 <= error <= .002, f"{where} failed FP64 check")
                         root_mean = float(row["rms"])
                         require(0 <= root_mean <= error, f"{where} invalid RMS error")
-                        require(initial.setdefault(method, (error, root_mean)) == (error, root_mean), where)
+                        code = int(row["jit_bytes"])
+                        require(code > 0 if method in JIT else code == 0, f"{where} wrong JIT size")
+                        check = error, root_mean, code
+                        require(initial.setdefault(method, check) == check, where)
                         rms[method] = max(rms[method], root_mean)
                         errors[method] = max(errors[method], error)
                         cpu[method] += process * batch
@@ -123,7 +127,7 @@ def summary(name, records):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("panel", choices=("public", "unseen", "edges", "rotating", "large"))
+    parser.add_argument("panel", choices=("public", "unseen", "edges", "rotating", "large", "compact"))
     parser.add_argument("folder", type=Path)
     parser.add_argument("--table", type=Path)
     args = parser.parse_args()
@@ -141,6 +145,8 @@ def main():
     for seed in SEEDS:
         summary(str(seed), [metrics(v, seed) for v in times.values()])
     summary(args.panel, records)
+    original = [min(r[p] for p in PEERS if p not in JIT) for r in records]
+    print("Initial ten rivals", f"{geometric_mean(original):.5f}", sum(x > 1 for x in original), "wins")
     print("Ahead on every seed", sum(min(r[f"speed_{s}"] for s in SEEDS) > 1 for r in records))
     print("Within 1%", sum(.99 <= r["speed"] <= 1.01 for r in records))
     print("Within 3%", sum(.97 <= r["speed"] <= 1.03 for r in records))

@@ -7,8 +7,8 @@ if [[ $# -lt 2 || $# -gt 3 || ! -x "$1/bench" ]]; then
 fi
 case "${3:-all}" in
     rank) panels=(public unseen edges) ;;
-    controls) panels=(rotating large) ;;
-    all) panels=(public unseen edges rotating large) ;;
+    controls) panels=(rotating large compact) ;;
+    all) panels=(public unseen edges rotating large compact) ;;
     *) echo "Invalid panel group" >&2; exit 2 ;;
 esac
 runner=$(cd "$(dirname "$0")" && pwd)/run.sh
@@ -28,7 +28,8 @@ export OPENBLAS_NUM_THREADS=1 ULMBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAX
 methods=(cob=./cob.dylib base=./base.dylib maxmul=./peers.dylib:maxmul
          mp=./peers.dylib:mp apple=./peers.dylib:apple eigen=./eigen.dylib
          fixed=./fixed.dylib elastic=./elastic.dylib openblas=./openblas.dylib ulm=./ulm.dylib
-         blis=./blis.dylib brew=./brew.dylib)
+         blis=./blis.dylib brew=./brew.dylib
+         xsmm=./xsmm0.dylib:rank_vendor_sgemm cached=./xsmm1.dylib:rank_vendor_sgemm)
 for panel in "${panels[@]}"; do
     command=(./bench)
     if [[ $panel == rotating ]]; then command+=(--rotate); fi

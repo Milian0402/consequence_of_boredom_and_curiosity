@@ -51,7 +51,7 @@ def analyze(case, values, rng):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("panel", choices=("public", "unseen", "edges", "rotating", "large"))
+    parser.add_argument("panel", choices=("public", "unseen", "edges", "rotating", "large", "compact"))
     parser.add_argument("folder", type=Path)
     parser.add_argument("--table", type=Path)
     args = parser.parse_args()

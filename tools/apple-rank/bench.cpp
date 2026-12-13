@@ -18,9 +18,12 @@
 #include <vector>
 
 using Gemm = void (*)(int, int, int, const float *, int, const float *, int, float *, int);
+using JitSize = size_t (*)(int, int, int);
 struct Method {
     std::string name;
     Gemm call;
+    JitSize jit;
+    size_t code_size = 0;
     double error = 0;
     double squared_error = 0;
 };
@@ -50,7 +53,8 @@ static Method load(std::string arg)
     if (configure && !configure()) fail("CBLAS core or thread count mismatch");
     auto call = reinterpret_cast<Gemm>(dlsym(handle, entry.c_str()));
     if (!call) fail(dlerror());
-    return {name, call};
+    auto jit = reinterpret_cast<JitSize>(dlsym(handle, "apple_rank_jit"));
+    return {name, call, jit};
 }
 
 static constexpr float guard = 777.f;
@@ -105,7 +109,13 @@ static void run(const char *family, int m, int n, int k, unsigned seed, int inde
     auto call = [&](Gemm f, Product &mat) {
         f(m, n, k, mat.a.data, k, mat.b.data, n, mat.c.data, n);
     };
-    for (auto &method : methods) method.error = method.squared_error = 0;
+    for (auto &method : methods) {
+        method.error = method.squared_error = 0;
+        if (method.jit) {
+            method.code_size = method.jit(m, n, k);
+            if (!method.code_size) fail("invalid JIT kernel");
+        }
+    }
     std::vector<std::unique_ptr<Product>> products;
     for (int copy = 0; copy < copies; ++copy) {
         products.push_back(std::make_unique<Product>(m, n, k, count, key + copy * 0x9e3779b9u));
@@ -169,10 +179,10 @@ static void run(const char *family, int m, int n, int k, unsigned seed, int inde
                 if (c.data[c.size / 2] != mat->sample[id]) fail("output changed after preflight");
                 c.check();
             }
-            std::printf("%s,%d,%d,%d,%u,%d,%d,%s,%d,%.7f,%.10g,%.7f,%.7f,%d,%.10g\n", family, m, n, k, seed,
+            std::printf("%s,%d,%d,%d,%u,%d,%d,%s,%d,%.7f,%.10g,%.7f,%.7f,%d,%.10g,%zu\n", family, m, n, k, seed,
                         r, p, method.name.c_str(), batch, dt / (1000. * batch), method.error,
                         cpu_time / (1000. * batch), thread_time / (1000. * batch), copies,
-                        std::sqrt(method.squared_error / (double(m) * n * copies)));
+                        std::sqrt(method.squared_error / (double(m) * n * copies)), method.code_size);
         }
     }
     for (auto &mat : products) {
@@ -217,7 +227,7 @@ int main(int argc, char **argv)
     if (rounds % methods.size()) fail("use a whole number of balanced cycles");
     char name[64];
     int m, n, k, idx = 0;
-    std::puts("family,m,n,k,seed,round,position,name,batch,us,error,process_us,thread_us,copies,rms");
+    std::puts("family,m,n,k,seed,round,position,name,batch,us,error,process_us,thread_us,copies,rms,jit_bytes");
     while (std::scanf("%63s%d%d%d", name, &m, &n, &k) == 4) {
         if (std::min({m, n, k}) < 1 || std::max({m, n, k}) > 65536) fail("invalid dimensions");
         run(name, m, n, k, seed, idx++, rounds, work, methods, rotating);
