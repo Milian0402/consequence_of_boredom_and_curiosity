@@ -12,8 +12,8 @@
         svmopa_za32_f32_m(3, pg, pg, ax, svget4_f32(bv, 3));                                       \
     } while (0)
 
-__attribute__((always_inline)) static inline void
-cob_sme_dot4(svfloat32x4_t av, const float *right) __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_sme_dot4(svfloat32x4_t av,
+                                 const float *right) __arm_streaming __arm_inout("za")
 {
     const svcount_t all = svptrue_c32();
     const svbool_t pg = svptrue_b32();
@@ -28,9 +28,9 @@ cob_sme_dot4(svfloat32x4_t av, const float *right) __arm_streaming __arm_inout("
    B block equally among the output tiles. Each trip copies 256 adjacent
    floats of B and computes 4 * rate outer products for the current tile.
    All four panels of the destination are complete before we swap buffers. */
-__attribute__((always_inline)) static inline void
-cob_sme_advance(const float *ap, const float *bp, size_t depth, const float *src, size_t ldb,
-                float *dst, size_t panel, size_t rate) __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_sme_advance(const float *ap, const float *bp, size_t depth,
+                                    const float *src, size_t ldb, float *dst, size_t panel,
+                                    size_t rate) __arm_streaming __arm_inout("za")
 {
     const svcount_t all = svptrue_c32();
     const size_t count = depth / (4 * rate);
@@ -64,10 +64,8 @@ cob_sme_advance(const float *ap, const float *bp, size_t depth, const float *src
     }
 }
 
-__attribute__((always_inline)) static inline void cob_sme_pack_columns(const float *b, size_t ldb,
-                                                                       size_t k, size_t n,
-                                                                       float *bp,
-                                                                       size_t panel) __arm_streaming
+COB_SME_INLINE void cob_sme_pack_columns(const float *b, size_t ldb, size_t k, size_t n, float *bp,
+                                         size_t panel) __arm_streaming
 {
     const svcount_t all = svptrue_c32();
     for (size_t p = 0; p < k; ++p) {
@@ -83,8 +81,7 @@ __attribute__((always_inline)) static inline void cob_sme_pack_columns(const flo
    register list. Bind the inputs individually so the compiler sees the
    ZA dependencies without copying each row into four adjacent registers.
    Use non-temporal stores only for one-pass output, never partial sums. */
-__attribute__((always_inline)) static inline void
-cob_sme_stream_store(float *c, size_t ldc) __arm_streaming __arm_in("za")
+COB_SME_INLINE void cob_sme_stream_store(float *c, size_t ldc) __arm_streaming __arm_in("za")
 {
 #pragma clang loop unroll(full)
     for (uint32_t r = 0; r < 16; r += 4) {
@@ -114,9 +111,8 @@ cob_sme_stream_store(float *c, size_t ldc) __arm_streaming __arm_in("za")
     }
 }
 
-__attribute__((always_inline)) static inline void
-cob_sme_finish_tile(float *c, size_t ldc, size_t rows, size_t cols, bool first,
-                    bool stream) __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_sme_finish_tile(float *c, size_t ldc, size_t rows, size_t cols, bool first,
+                                        bool stream) __arm_streaming __arm_inout("za")
 {
     if (rows == 16 && cols == 64) {
         if (!first) add_c_into_za(c, ldc);
@@ -231,9 +227,8 @@ static int cob_sme_stream_columns(int m, int n, int k, const float *a, int lda, 
 
 /* Interleave rows 0,4,8,12, then 1,5,9,13, etc. A second four-way
    zip gives columns in order. All of ZA remains available to the product. */
-__attribute__((always_inline)) static inline svfloat32x4_t
-cob_sme_zip_rows(const float *a, size_t lda, size_t height, svbool_t live,
-                 size_t row) __arm_streaming
+COB_SME_INLINE svfloat32x4_t cob_sme_zip_rows(const float *a, size_t lda, size_t height,
+                                              svbool_t live, size_t row) __arm_streaming
 {
 #define COB_ROW(i) ((i) < height ? svld1_f32(live, a + (i) * lda) : svdup_f32(0))
     return svzip_f32_x4(
@@ -245,8 +240,8 @@ cob_sme_zip_rows(const float *a, size_t lda, size_t height, svbool_t live,
     svzip_f32_x4(                                                                                  \
         svcreate4_f32(svget4_f32(r0, i), svget4_f32(r1, i), svget4_f32(r2, i), svget4_f32(r3, i)))
 
-__attribute__((always_inline)) static inline void
-cob_sme_transpose(float *dst, const float *a, size_t lda, svbool_t live) __arm_streaming
+COB_SME_INLINE void cob_sme_transpose(float *dst, const float *a, size_t lda,
+                                      svbool_t live) __arm_streaming
 {
     const svcount_t all = svptrue_c32();
     svfloat32x4_t r0 = cob_sme_zip_rows(a, lda, 16, live, 0);
@@ -263,9 +258,9 @@ cob_sme_transpose(float *dst, const float *a, size_t lda, svbool_t live) __arm_s
    columns directly into the outer products. One or two bands of
    16 output columns get four or two partial sums. Wider tiles
    need only one set of accumulators. */
-__attribute__((always_inline)) static inline void
-cob_sme_narrow_step(svfloat32x4_t av, const float *b, size_t ldb, size_t width, size_t start,
-                    size_t depth, unsigned bands) __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_sme_narrow_step(svfloat32x4_t av, const float *b, size_t ldb, size_t width,
+                                        size_t start, size_t depth,
+                                        unsigned bands) __arm_streaming __arm_inout("za")
 {
     const svbool_t all = svptrue_b32();
     const svbool_t low = svwhilelt_b32_u64(0, width);
@@ -296,9 +291,9 @@ cob_sme_narrow_step(svfloat32x4_t av, const float *b, size_t ldb, size_t width, 
 #undef COB_NARROW_LANE
 }
 
-__attribute__((always_inline)) static inline void
-cob_sme_narrow_block(const float *a, size_t lda, const float *b, size_t ldb, size_t height,
-                     size_t width, size_t depth, unsigned bands) __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_sme_narrow_block(const float *a, size_t lda, const float *b, size_t ldb,
+                                         size_t height, size_t width, size_t depth,
+                                         unsigned bands) __arm_streaming __arm_inout("za")
 {
     const svbool_t live = svwhilelt_b32_u64(0, depth);
     svfloat32x4_t r0 = cob_sme_zip_rows(a, lda, height, live, 0);
@@ -312,9 +307,8 @@ cob_sme_narrow_block(const float *a, size_t lda, const float *b, size_t ldb, siz
 }
 #undef COB_COLUMNS
 
-__attribute__((always_inline)) static inline void
-cob_sme_reduce_narrow(float *c, size_t ldc, size_t height, size_t width, bool pair,
-                      bool add) __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_sme_reduce_narrow(float *c, size_t ldc, size_t height, size_t width,
+                                          bool pair, bool add) __arm_streaming __arm_inout("za")
 {
     const svbool_t all = svptrue_b32();
     const svbool_t low = svwhilelt_b32_u64(0, width), high = svwhilelt_b32_u64(16, width);
@@ -334,10 +328,10 @@ cob_sme_reduce_narrow(float *c, size_t ldc, size_t height, size_t width, bool pa
     }
 }
 
-__attribute__((always_inline)) static inline void
-cob_sme_narrow_tile(const float *a, size_t lda, const float *b, size_t ldb, float *c, size_t ldc,
-                    size_t height, size_t width, size_t depth, unsigned bands,
-                    bool add) __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_sme_narrow_tile(const float *a, size_t lda, const float *b, size_t ldb,
+                                        float *c, size_t ldc, size_t height, size_t width,
+                                        size_t depth, unsigned bands,
+                                        bool add) __arm_streaming __arm_inout("za")
 {
     svzero_za();
     size_t p = 0;
@@ -389,10 +383,9 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_narrow(size_t m, size
 /* The last strip of a wider product can reuse its packed A. Split
    the depth across ZA tiles rather than spending all four on columns
    that would be discarded at the store. */
-__attribute__((always_inline)) static inline void
-cob_sme_last_strip(size_t k, const float *ap, const float *b, size_t ldb, float *c, size_t ldc,
-                   size_t height, size_t width, unsigned bands,
-                   bool add) __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_sme_last_strip(size_t k, const float *ap, const float *b, size_t ldb,
+                                       float *c, size_t ldc, size_t height, size_t width,
+                                       unsigned bands, bool add) __arm_streaming __arm_inout("za")
 {
     for (size_t p = 0; p < k; p += 4) {
         const svcount_t live = svwhilelt_c32_u64(0, (k - p) * 16, 4);
@@ -415,9 +408,9 @@ cob_sme_packed_strip(const float *ap, const float *bp, size_t depth, float *c, s
 
 /* The first pair of 64-column tiles splits the pack for the next chunk
    of A. Each tile computes 32 depth steps per 16 transposed columns. */
-__attribute__((always_inline)) static inline void
-cob_sme_advance_a(const float *ap, const float *bp, size_t depth, const float *a, size_t lda,
-                  float *next, bool second) __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_sme_advance_a(const float *ap, const float *bp, size_t depth,
+                                      const float *a, size_t lda, float *next,
+                                      bool second) __arm_streaming __arm_inout("za")
 {
     const svcount_t all = svptrue_c32();
     const size_t bulk = depth / 32 * 32;
@@ -443,9 +436,8 @@ cob_sme_advance_a(const float *ap, const float *bp, size_t depth, const float *a
 /* Work from right to left so the last tile is full width. As it
    consumes each group of 16 depth values, overwrite just that group
    with the next 16 rows of A. Only one 48 KiB panel is needed. */
-__attribute__((always_inline)) static inline void
-cob_sme_direct_next(size_t k, float *ap, const float *b, int ldb, const float *a,
-                    int lda) __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_sme_direct_next(size_t k, float *ap, const float *b, int ldb,
+                                        const float *a, int lda) __arm_streaming __arm_inout("za")
 {
     for (size_t p = 0; p < k; p += 16) {
         const size_t count = min_size(16, k - p);

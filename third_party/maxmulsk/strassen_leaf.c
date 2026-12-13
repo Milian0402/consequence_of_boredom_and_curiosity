@@ -12,13 +12,21 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+/* Unoptimized Apple Clang can spill streaming vectors to the stack at
+   each forced inline site. Let debug builds use ordinary calls instead. */
+#if defined(__OPTIMIZE__)
+#define COB_SME_INLINE __attribute__((always_inline)) static inline
+#else
+#define COB_SME_INLINE static inline
+#endif
+
 #define RESTRICT restrict
 #define MAXMULSK_V51_FILL 0
 #define MAXMULSK_V51_FUSE 1
 #define MAXMULSK_V51_PFA 1
 #define MAXMULSK_V51_PFB 0
 
-__attribute__((always_inline)) static inline size_t min_size(size_t a, size_t b)
+COB_SME_INLINE size_t min_size(size_t a, size_t b)
     __arm_streaming_compatible { return a < b ? a : b; }
 
 // Output group g of the vertical drain is four consecutive vertical slices of
@@ -311,7 +319,7 @@ static void add_c_into_za(const float* RESTRICT C, size_t wide_of_C) __arm_inout
 // Pulls the next full C tile's 16 rows (256 B each, two 128 B lines) towards L2
 // while this tile computes, so add_c_into_za does not wait on memory. Without it
 // reading C at the tile's end cost 3-5% on multi-panel shapes.
-__attribute__((always_inline)) static inline void prefetch_c_tile(const float* C, size_t wide_of_C) __arm_streaming_compatible {
+COB_SME_INLINE void prefetch_c_tile(const float* C, size_t wide_of_C) __arm_streaming_compatible {
     for (size_t i = 0; i < 16; i++) {
         const float* row = C + i * wide_of_C;
         __asm__ volatile("prfm pldl2keep, [%0]\n\tprfm pldl2keep, [%0, #128]" :: "r"(row));
@@ -428,7 +436,7 @@ do {                                                                       \
 // Packs the Mc block starting at row mm into packed_A, one 16-row slot per
 // (ir/16) at stride Kc_pad*16 -- the slot layout of the original driver.
 // ZA is used as transpose scratch only (see the chunk macros).
-__attribute__((always_inline)) static inline
+COB_SME_INLINE
 void pack_A_block(const float* A, size_t K, size_t mm, size_t mcl,
                   size_t kk, size_t kcl, size_t Kc_pad,
                   float* packed_A, float* stage) __arm_streaming __arm_inout("za") {
@@ -456,7 +464,7 @@ void pack_A_block(const float* A, size_t K, size_t mm, size_t mcl,
 // block at row 0 into packed_A, with B rows spread over the slots of every
 // FULL A chunk. Rows left over when the full chunks run out (or all of B,
 // when there is no full chunk) are copied after the A work.
-__attribute__((always_inline)) static inline
+COB_SME_INLINE
 void fuse_pack(const float* A, const float* B, size_t K, size_t N,
                size_t mcl, size_t nn, size_t ncl, size_t kk, size_t kcl,
                size_t Kc, size_t Kc_pad,
@@ -515,12 +523,12 @@ void fuse_pack(const float* A, const float* B, size_t K, size_t N,
 // matrix (built from the same bounds the next pack will read); prfm never faults, but
 // no address outside the matrix is ever formed.
 typedef struct { const float* base; size_t ld, lines_per_row, total, next, per_tile; } PfCursor;
-__attribute__((always_inline)) static inline
+COB_SME_INLINE
 void pf_set(PfCursor* c, const float* base, size_t ld, size_t rows, size_t row_floats, size_t tiles) __arm_streaming_compatible {
     c->base = base; c->ld = ld; c->lines_per_row = (row_floats + 31) / 32; c->total = rows * c->lines_per_row; c->next = 0;
     c->per_tile = tiles ? (c->total + tiles - 1) / tiles : c->total;
 }
-__attribute__((always_inline)) static inline void pf_issue(PfCursor* c) __arm_streaming_compatible {
+COB_SME_INLINE void pf_issue(PfCursor* c) __arm_streaming_compatible {
     for (size_t i = 0; i < c->per_tile && c->next < c->total; i++, c->next++) {
         const float* a = c->base + (c->next / c->lines_per_row) * c->ld + (c->next % c->lines_per_row) * 32;
         __asm__ volatile("prfm pldl2keep, [%0]" :: "r"(a));
@@ -530,7 +538,7 @@ __attribute__((always_inline)) static inline void pf_issue(PfCursor* c) __arm_st
 // Source of the A pack that follows the Mc block at row mm of (kk, nn): the next Mc block
 // of the same (kk, nn), else the first A block of the next (kk, nn); nothing after the
 // last. Rows / columns are clamped exactly as the packs clamp them.
-__attribute__((always_inline)) static inline
+COB_SME_INLINE
 void pf_next_a(PfCursor* c, const float* A, size_t lda, size_t M, size_t K, size_t N, size_t Mc, size_t Kc, size_t Nc,
                size_t kk, size_t nn, size_t mm, size_t tiles) __arm_streaming_compatible {
     size_t r0, rows, k0;
@@ -547,7 +555,7 @@ static void cob_sme_packed_strip(const float* ap, const float* bp, size_t depth,
 
 // Packed Mc against Nc. A narrow final panel can split the reduction
 // across ZA tiles. Full tiles retain the original arithmetic order.
-__attribute__((always_inline)) static inline
+COB_SME_INLINE
 void compute_block(float* C, size_t N, size_t mm, size_t mcl,
                    size_t nn, size_t ncl, size_t kcl, bool first_k,
                    size_t Kc, size_t Kc_pad,
@@ -683,8 +691,7 @@ int cob_sgemm_strassen_sme_leaf(int m, int n, int k, const float* a, int lda,
 
 /* The vector kernel broadcasts each group of four A coefficients over as
    many as 256 contiguous columns of B and keeps results in ZA across K. */
-__attribute__((always_inline))
-static inline void cob_sme_vector_tile(int rows, int groups, int columns, int k,
+COB_SME_INLINE void cob_sme_vector_tile(int rows, int groups, int columns, int k,
     const float* a, int lda, const float* b, int ldb, float* c, int ldc, int first)
     __arm_streaming __arm_inout("za")
 {
@@ -760,8 +767,7 @@ static inline void cob_sme_vector_tile(int rows, int groups, int columns, int k,
     }
 }
 
-__attribute__((always_inline))
-static inline void cob_sme_vector_rows(int rows, int n, int k, const float* a, int lda,
+COB_SME_INLINE void cob_sme_vector_rows(int rows, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc)
     __arm_streaming __arm_inout("za")
 {
@@ -795,8 +801,7 @@ static inline void cob_sme_vector_rows(int rows, int n, int k, const float* a, i
 
 /* One group of K rows of B is walked in increasing output-column order.
    Pack only the short left operand, keeping B in the caller's layout. */
-__attribute__((always_inline))
-static inline void cob_sme_outer_rows(int m, int n, int k, const float *a, int lda,
+COB_SME_INLINE void cob_sme_outer_rows(int m, int n, int k, const float *a, int lda,
                         const float *b, int ldb, float *c, int ldc)
     __arm_streaming __arm_inout("za")
 {
@@ -868,7 +873,7 @@ static inline void cob_sme_outer_rows(int m, int n, int k, const float *a, int l
 }
 /* Reorient up to sixteen A rows inside ZA and pad its unused rows with zeros.
    Each four consecutive packed K vectors can then be loaded in one instruction. */
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_sme_pack_short_a(int m, int count, const float* a, int lda,
                      float* dst) __arm_streaming __arm_inout("za")
 {
@@ -887,7 +892,7 @@ cob_sme_pack_short_a(int m, int count, const float* a, int lda,
     }
 }
 
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_sme_short_k_tile(int count, const float* packed, const float* b, int stride,
                      svcount_t columns) __arm_streaming __arm_inout("za")
 {
@@ -921,7 +926,7 @@ cob_sme_short_k_tile(int count, const float* packed, const float* b, int stride,
     }
 }
 
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_sme_write_short_c(int m, int n, float* c, int ldc, int first) __arm_streaming __arm_inout("za")
 {
     const svbool_t all = svptrue_b32();
@@ -950,8 +955,7 @@ cob_sme_write_short_c(int m, int n, float* c, int ldc, int first) __arm_streamin
 
 /* Pack only the short operand. Accumulate depth panels separately
    before adding them to C, so very long products avoid a single chain. */
-__attribute__((always_inline))
-static inline void cob_sme_transposed_short_rows(int m, int n, int k, const float* a, int lda,
+COB_SME_INLINE void cob_sme_transposed_short_rows(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc) __arm_streaming __arm_inout("za")
 {
     // Bound the transpose to 32 KiB, including when a small-stack thread calls us.
@@ -993,7 +997,7 @@ int cob_sgemm_sme_few_rows(int m, int n, int k, const float* a, int lda,
     return 1;
 }
 
-__attribute__((always_inline)) static inline svfloat32_t
+COB_SME_INLINE svfloat32_t
 cob_sme_add4(svfloat32x4_t group) __arm_streaming
 {
     const svbool_t all = svptrue_b32();
@@ -1004,7 +1008,7 @@ cob_sme_add4(svfloat32x4_t group) __arm_streaming
 
 /* Multiply a row-major A by one column of B. Each row owns a group of 64
    partial sums in ZA. All lanes contribute to the final dot product. */
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_sme_dot_tile(int rows, int k, const float *a, int lda, const float *b, float *c, int ldc,
                  int first) __arm_streaming __arm_inout("za")
 {
@@ -1107,8 +1111,7 @@ int cob_sgemm_sme_one_column(int m, int k, const float* a, int lda,
    Combine while loading the native leaf's packed representation. */
 #include <stddef.h>
 
-__attribute__((always_inline))
-static inline svfloat32x4_t load_four(const float* src, ptrdiff_t delta, int sign, svcount_t p4)
+COB_SME_INLINE svfloat32x4_t load_four(const float* src, ptrdiff_t delta, int sign, svcount_t p4)
     __arm_streaming
 {
     const svbool_t pg = svptrue_b32();
@@ -1122,8 +1125,7 @@ static inline svfloat32x4_t load_four(const float* src, ptrdiff_t delta, int sig
 #undef LINEAR_LANE
 }
 
-__attribute__((always_inline))
-static inline void fused_pack_a(const float* src, ptrdiff_t delta, int sign,
+COB_SME_INLINE void fused_pack_a(const float* src, ptrdiff_t delta, int sign,
     size_t ld, size_t rows, size_t kk, size_t klen, size_t kc, float* packed)
     __arm_streaming __arm_inout("za")
 {
@@ -1161,8 +1163,7 @@ static inline void fused_pack_a(const float* src, ptrdiff_t delta, int sign,
     }
 }
 
-__attribute__((always_inline))
-static inline void fused_pack_b(const float* src, ptrdiff_t delta, int sign, size_t ld,
+COB_SME_INLINE void fused_pack_b(const float* src, ptrdiff_t delta, int sign, size_t ld,
     size_t jj, size_t nn, size_t kk, size_t klen, size_t kc, float* packed) __arm_streaming
 {
     const svcount_t p4 = svptrue_c32();
@@ -1306,8 +1307,7 @@ int cob_sgemm_strassen_fused_square(int n, const float* a, int lda,
     return cob_sgemm_sme_fused_tiles(n, n, n, a, lda, b, ldb, c, ldc);
 }
 /* A packed 16-row panel feeds four 16-column SME tiles for small SGEMM. */
-__attribute__((always_inline))
-static inline void cob_sme_tiny_step(int groups,int p,svbool_t rows,svbool_t c0,svbool_t c1,
+COB_SME_INLINE void cob_sme_tiny_step(int groups,int p,svbool_t rows,svbool_t c0,svbool_t c1,
                               svbool_t c2,svbool_t c3,const float *pack,const float *b,int ldb)
     __arm_streaming __arm_inout("za")
 {
@@ -1319,8 +1319,7 @@ static inline void cob_sme_tiny_step(int groups,int p,svbool_t rows,svbool_t c0,
     if (groups>3) svmopa_za32_f32_m(3,rows,c3,a,svld1_f32(c3,r+48));
 }
 
-__attribute__((always_inline))
-static inline void cob_sme_tiny_tile(int groups,int rows,int width,int k,const float *pack,const float *b,
+COB_SME_INLINE void cob_sme_tiny_tile(int groups,int rows,int width,int k,const float *pack,const float *b,
                         int ldb,float *c,int ldc) __arm_streaming __arm_inout("za")
 {
     svbool_t r=svwhilelt_b32_s32(0,rows), c0=svwhilelt_b32_s32(0,width);
@@ -1344,8 +1343,7 @@ static inline void cob_sme_tiny_tile(int groups,int rows,int width,int k,const f
 /* 32x32 four-accumulator outer product with row-major B. Consecutive A
    vectors provide 16 or 32 rows in each step. Sizes are always multiples
    of the 16-lane streaming vector length. */
-__attribute__((always_inline))
-static inline void cob_sme_regular_pack(int mr, int k, const float* a, int lda, float* ap)
+COB_SME_INLINE void cob_sme_regular_pack(int mr, int k, const float* a, int lda, float* ap)
     __arm_streaming __arm_inout("za")
 {
     const svbool_t pg = svptrue_b32();
@@ -1363,8 +1361,7 @@ static inline void cob_sme_regular_pack(int mr, int k, const float* a, int lda, 
     }
 }
 
-__attribute__((always_inline))
-static inline void cob_sme_regular_tile(int mr, int nr, int k, const float* ap, const float* b,
+COB_SME_INLINE void cob_sme_regular_tile(int mr, int nr, int k, const float* ap, const float* b,
     int ldb, float* c, int ldc) __arm_streaming __arm_inout("za")
 {
     const svbool_t pg = svptrue_b32();
@@ -1408,8 +1405,7 @@ static inline void cob_sme_regular_tile(int mr, int nr, int k, const float* ap, 
     }
 }
 
-__attribute__((always_inline))
-static inline void cob_sme_regular_band(int mr, int n, int k, const float* a, int lda, const float* b, int ldb,
+COB_SME_INLINE void cob_sme_regular_band(int mr, int n, int k, const float* a, int lda, const float* b, int ldb,
     float* c, int ldc, float* ap) __arm_streaming __arm_inout("za")
 {
     cob_sme_regular_pack(mr,k,a,lda,ap);
@@ -1419,8 +1415,7 @@ static inline void cob_sme_regular_band(int mr, int n, int k, const float* a, in
 }
 
 
-__attribute__((always_inline))
-static inline void cob_sme_regular_grid(int m,int n,int k,const float* a,int lda,const float* b,int ldb,
+COB_SME_INLINE void cob_sme_regular_grid(int m,int n,int k,const float* a,int lda,const float* b,int ldb,
                            float* c,int ldc) __arm_streaming __arm_inout("za")
 {
     _Alignas(64) float ap[32*96];
@@ -1473,7 +1468,7 @@ __attribute__((noinline)) static int cob_sme_tiny_legacy(int m,int n,int k,const
 
 /* Move four independent source rows into ZA in one instruction. Reading four
    columns back as a vector group writes 64 packed floats with a single store. */
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_rect_pack16(const float *a, int lda, float *packed) __arm_streaming __arm_inout("za")
 {
     const svbool_t full = svptrue_b32();
@@ -1491,7 +1486,7 @@ cob_rect_pack16(const float *a, int lda, float *packed) __arm_streaming __arm_in
 }
 /* Pack four K slices together in each 16-row A panel. A compact 16-column B
    then supplies all four K steps with a single four-vector load. */
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_rect_pack(int panel_rows, int k, const float *a, int lda,
               float *packed) __arm_streaming __arm_inout("za")
 {
@@ -1499,7 +1494,7 @@ cob_rect_pack(int panel_rows, int k, const float *a, int lda,
         for (int p = 0; p < k; p += 16)
             cob_rect_pack16(a + (size_t)row * lda + p, lda, packed + (size_t)row * k + 16 * p);
 }
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_rect_tile(int panel_rows, int k, const float *packed, const float *b, int ldb, float *c,
               int ldc) __arm_streaming __arm_inout("za")
 {
@@ -1539,7 +1534,7 @@ cob_rect_tile(int panel_rows, int k, const float *packed, const float *b, int ld
         if (panel_rows == 64) svst1_hor_za32(3, row, full, dst + 48 * (size_t)ldc);
     }
 }
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_rect_band(int h, int n, int k, const float *a, int lda, const float *b, int ldb, float *c,
               int ldc, float *packed) __arm_streaming __arm_inout("za")
 {
@@ -1547,7 +1542,7 @@ cob_rect_band(int h, int n, int k, const float *a, int lda, const float *b, int 
     for (int j = 0; j < n; j += 16)
         cob_rect_tile(h, k, packed, b + j, ldb, c + j, ldc);
 }
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_rect_grid(int m, int n, int k, const float *a, int lda, const float *b, int ldb, float *c,
               int ldc) __arm_streaming __arm_inout("za")
 {
@@ -1584,7 +1579,7 @@ __arm_new("za") __arm_locally_streaming
 
 /* The first twelve depth slices of both row panels live in Z registers.
    Later slices take a compact tile-major stack path. */
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_small_input(int m, int rem, const float *a, int lda)
     __arm_streaming __arm_inout("za")
 {
@@ -1603,7 +1598,7 @@ cob_small_input(int m, int rem, const float *a, int lda)
 #undef FILL_FOUR
 }
 
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_small_compute(int m,int n,int k,const float *a,int lda,const float *b,int ldb,float *c,int ldc)
     __arm_streaming __arm_inout("za")
 {
@@ -1672,7 +1667,7 @@ cob_small_entry(int m,int n,int k,const float *a,int lda,const float *b,int ldb,
 
 /* Keep three horizontal output tiles in ZA0..2. ZA3 transposes one
    16x16 input panel, and four adjacent A columns leave ZA together. */
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_edge_a(int rows, int depth, const float *a, int lda)
     __arm_streaming __arm_inout("za")
 {
@@ -1688,7 +1683,7 @@ cob_edge_a(int rows, int depth, const float *a, int lda)
     for (; i < rows; ++i) svld1_hor_za32(3,i,depth_mask,a+(size_t)i*lda);
 }
 
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_edge_dot(int bands, int full_pair, svbool_t last, svfloat32_t left, const float *right)
     __arm_streaming __arm_inout("za")
 {
@@ -1705,7 +1700,7 @@ cob_edge_dot(int bands, int full_pair, svbool_t last, svfloat32_t left, const fl
     if (bands==3) svmopa_za32_f32_m(2,all,last,left,svld1_f32(last,right+32));
 }
 
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_edge_panel(int bands, int rows, int n, int k, const float *a, int lda,
                const float *b,int ldb,float *c,int ldc)
     __arm_streaming __arm_inout("za")
@@ -1738,7 +1733,7 @@ cob_edge_panel(int bands, int rows, int n, int k, const float *a, int lda,
     }
 }
 
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_edge_shape(int bands,int m,int n,int k,const float *a,int lda,
                const float *b,int ldb,float *c,int ldc)
     __arm_streaming __arm_inout("za")
@@ -1772,7 +1767,7 @@ int cob_sgemm_sme_tiny(int m, int n, int k, const float *a, int lda, const float
 
 /* Stream one 64-column B panel through the first row tile. Keeping its packed
    copy in the cache lets every subsequent A panel use the existing SME kernel. */
-__attribute__((always_inline)) static inline void
+COB_SME_INLINE void
 cob_wide_first(int k, const float *ap, const float *b, int ldb, svcount_t cols,
                float *bp, bool full) __arm_streaming __arm_inout("za")
 {
