@@ -50,7 +50,8 @@ def measure(writer, methods, case, a, b, reference):
         gemm(m, n, k, a.ctypes.data, k, b.ctypes.data, n, result.ctypes.data, n)
         error = np.abs(reference - result)
         failed = np.count_nonzero(~(error <= 0.002))
-        writer.writerow((case, m, n, k, name, m * n, failed, f"{error.max():.10g}"))
+        writer.writerow((case, m, n, k, name, m * n, failed, f"{error.max():.10g}",
+                         f"{np.sqrt(np.mean(np.square(error, dtype=np.float64))):.10g}"))
         if failed and name == "cob":
             ok = False
     return ok
@@ -81,7 +82,7 @@ def main():
         for name in ("base", "cob")
     }
     out = csv.writer(sys.stdout, lineterminator="\n")
-    out.writerow(("inputs", "m", "n", "k", "name", "cells", "failed", "max_error"))
+    out.writerow(("inputs", "m", "n", "k", "name", "cells", "failed", "max_error", "rms"))
     ok = True
     for m, n, k in SHAPES:
         rng = np.random.Generator(np.random.PCG64(SEED))

@@ -51,6 +51,7 @@ def load(panel, folder):
     timings = {case: defaultdict(dict) for case in cases}
     errors, cpu, thread = (defaultdict(float) for _ in range(3))
     shape_cpu, shape_thread = defaultdict(float), defaultdict(float)
+    rms = defaultdict(float)
     for seed in SEEDS:
         path = folder / f"{panel}-{seed}.csv.gz"
         with gzip.open(path, "rt") as source:
@@ -75,7 +76,10 @@ def load(panel, folder):
                                                       ("us", "error", "process_us", "thread_us"))
                         require(all(math.isfinite(x) and x > 0 for x in (us, process, caller)), where)
                         require(0 <= error <= .002, f"{where} failed FP64 check")
-                        require(initial.setdefault(method, error) == error, where)
+                        root_mean = float(row["rms"])
+                        require(0 <= root_mean <= error, f"{where} invalid RMS error")
+                        require(initial.setdefault(method, (error, root_mean)) == (error, root_mean), where)
+                        rms[method] = max(rms[method], root_mean)
                         errors[method] = max(errors[method], error)
                         cpu[method] += process * batch
                         thread[method] += caller * batch
@@ -89,7 +93,7 @@ def load(panel, folder):
     utilization = {method: cpu[method] / thread[method] for method in METHODS}
     for method, ratio in utilization.items():
         require(0.98 < ratio < 1.02, f"check thread settings for {method} ({ratio:.4f})")
-    return timings, errors, utilization
+    return timings, errors, utilization, rms
 
 
 def metrics(values, seed=None):
@@ -123,7 +127,7 @@ def main():
     parser.add_argument("folder", type=Path)
     parser.add_argument("--table", type=Path)
     args = parser.parse_args()
-    times, errors, cpu = load(args.panel, args.folder)
+    times, errors, cpu, rms = load(args.panel, args.folder)
     print("       panel    N   speed  win  >5%  <-5%  worst   total    old   won")
     records, groups = [], defaultdict(list)
     for case, values in times.items():
@@ -143,11 +147,11 @@ def main():
     print("Five lowest scores")
     for row in sorted(records, key=lambda x: x["speed"])[:5]:
         print("{m}x{n}x{k} {best} {speed:.5f}".format(**row))
-    print("   reference  ratio  wins   max error  CPU / caller")
+    print("   reference  ratio  wins   max error     max RMS  CPU / caller")
     for q in METHODS:
         ratios = [r[q] if q != "cob" else 1.0 for r in records]
         print(f"{q:>12}  {geometric_mean(ratios):.4f}  {sum(x > 1 for x in ratios):3d}   "
-              f"{errors[q]:.8f}    {cpu[q]:.5f}")
+              f"{errors[q]:.8f}  {rms[q]:.8f}   {cpu[q]:.5f}")
     if args.table:
         with args.table.open("w", newline="") as out:
             writer = csv.DictWriter(out, fieldnames=list(records[0]), lineterminator="\n")

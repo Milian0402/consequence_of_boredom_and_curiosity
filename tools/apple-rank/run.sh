@@ -40,6 +40,7 @@ for panel in "${panels[@]}"; do
         gzip -n "$file"
     done
     python3 "$tools/score.py" "$panel" "$out" --table "$out/$panel.csv"
+    python3 "$tools/sensitivity.py" "$panel" "$out" --table "$out/$panel-stability.csv"
 done
 shasum -c binaries.sha256
 (cd "$out/protocol" && shasum -c ../protocol.sha256)

@@ -22,6 +22,7 @@ struct Method {
     std::string name;
     Gemm call;
     double error = 0;
+    double squared_error = 0;
 };
 
 [[noreturn]] static void fail(const char *msg)
@@ -104,7 +105,7 @@ static void run(const char *family, int m, int n, int k, unsigned seed, int inde
     auto call = [&](Gemm f, Product &mat) {
         f(m, n, k, mat.a.data, k, mat.b.data, n, mat.c.data, n);
     };
-    for (auto &method : methods) method.error = 0;
+    for (auto &method : methods) method.error = method.squared_error = 0;
     std::vector<std::unique_ptr<Product>> products;
     for (int copy = 0; copy < copies; ++copy) {
         products.push_back(std::make_unique<Product>(m, n, k, count, key + copy * 0x9e3779b9u));
@@ -130,6 +131,7 @@ static void run(const char *family, int m, int n, int k, unsigned seed, int inde
                 double d = std::abs(c.data[i] - ref[i]);
                 if (!std::isfinite(d)) fail("nonfinite error");
                 method.error = std::max(method.error, d);
+                method.squared_error += d * d;
             }
             if (method.error > 0.002) {
                 std::fprintf(stderr, "%s %dx%dx%d max error %.9g\n", method.name.c_str(), m, n, k,
@@ -167,9 +169,10 @@ static void run(const char *family, int m, int n, int k, unsigned seed, int inde
                 if (c.data[c.size / 2] != mat->sample[id]) fail("output changed after preflight");
                 c.check();
             }
-            std::printf("%s,%d,%d,%d,%u,%d,%d,%s,%d,%.7f,%.10g,%.7f,%.7f,%d\n", family, m, n, k, seed,
+            std::printf("%s,%d,%d,%d,%u,%d,%d,%s,%d,%.7f,%.10g,%.7f,%.7f,%d,%.10g\n", family, m, n, k, seed,
                         r, p, method.name.c_str(), batch, dt / (1000. * batch), method.error,
-                        cpu_time / (1000. * batch), thread_time / (1000. * batch), copies);
+                        cpu_time / (1000. * batch), thread_time / (1000. * batch), copies,
+                        std::sqrt(method.squared_error / (double(m) * n * copies)));
         }
     }
     for (auto &mat : products) {
@@ -214,7 +217,7 @@ int main(int argc, char **argv)
     if (rounds % methods.size()) fail("use a whole number of balanced cycles");
     char name[64];
     int m, n, k, idx = 0;
-    std::puts("family,m,n,k,seed,round,position,name,batch,us,error,process_us,thread_us,copies");
+    std::puts("family,m,n,k,seed,round,position,name,batch,us,error,process_us,thread_us,copies,rms");
     while (std::scanf("%63s%d%d%d", name, &m, &n, &k) == 4) {
         if (std::min({m, n, k}) < 1 || std::max({m, n, k}) > 65536) fail("invalid dimensions");
         run(name, m, n, k, seed, idx++, rounds, work, methods, rotating);
