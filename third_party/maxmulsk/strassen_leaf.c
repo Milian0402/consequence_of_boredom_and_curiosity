@@ -3,7 +3,8 @@
 // Adapted in November 2026 from MaxMulSK v5.1,
 // https://github.com/UlasSertan/MaxMulSK/blob/7473af234eeaa79061bcc693acca77ad8a4e9c75/sme/v5/sme-1x4-fusedpack-v51.cpp
 // COB changes: C11 entry point for strided Strassen half-products, fixed
-// blocking, predicated partial B panels and packed Strassen sums. See LICENSE and NOTICE in this directory.
+// blocking, predicated partial B panels, packed Strassen sums and overlapped
+// operand packing in src/cob_sme_pipeline.inc. See LICENSE and NOTICE in this directory.
 
 #include <arm_sme.h>
 #include <arm_sve.h>
@@ -120,7 +121,7 @@ do {                                                               \
 // Same-tile write gap: 4 svmopa slots + 1 load (matches 4x1).
 // =========================================================================
 __attribute__((noinline))
-static void micro_kernel_1x4(float* RESTRICT packed_A, float* RESTRICT packed_B,
+static void micro_kernel_1x4(const float* RESTRICT packed_A, const float* RESTRICT packed_B,
                       size_t K_curr) __arm_inout("za") __arm_streaming {
     const size_t SVL = (size_t)svcntsw();
     const svbool_t pg = svptrue_b32();
@@ -674,11 +675,6 @@ int cob_sgemm_strassen_sme_leaf(int m, int n, int k, const float* a, int lda,
     return cob_sgemm_sme_packed(64, m, n, k, a, lda, b, ldb, c, ldc);
 }
 
-int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
-    const float* b, int ldb, float* c, int ldc)
-{
-    return cob_sgemm_sme_packed(256, m, n, k, a, lda, b, ldb, c, ldc);
-}
 /* The vector kernel broadcasts each group of four A coefficients over as
    many as 256 contiguous columns of B and keeps results in ZA across K. */
 __attribute__((always_inline))
@@ -1679,6 +1675,34 @@ int cob_sgemm_sme_tiny(int m, int n, int k, const float *a, int lda, const float
     return cob_sme_tiny_legacy(m, n, k, a, lda, b, ldb, c, ldc);
 }
 
+/* With few rows and a short reduction, re-reading B directly costs less
+   than packing it. This path also supports independent row strides. */
+__arm_locally_streaming __arm_new("za") static int
+cob_sme_direct_columns(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
+                       float *c, int ldc, float *packed_a, size_t depth)
+{
+    if (svcntsw() != 16) return 0;
+    _Alignas(64) float stage[16 * 64];
+    pack_A_block(a, lda, 0, m, 0, k, depth, packed_a, stage);
+
+    for (int col = 0; col < n; col += 64) {
+        const int width = n - col < 64 ? n - col : 64;
+        for (int row = 0; row < m; row += 16) {
+            const int height = m - row < 16 ? m - row : 16;
+            const float *left = packed_a + row * depth;
+            float *dst = c + (size_t)row * ldc + col;
+            svzero_za();
+            if (width == 64)
+                cob_sme_short_k_tile(k, left, b + col, ldb, svptrue_c32());
+            else
+                cob_sme_short_k_tile(k, left, b + col, ldb, svwhilelt_c32_u64(0, (unsigned)width, 4));
+            if (width == 64 && height == 16) store_za(dst, ldc);
+            else cob_sme_transfer_short_c(height, width, dst, ldc, 1);
+        }
+    }
+    return 1;
+}
+
 #if defined(COB_ENABLE_APPLE_MEDIUM_WIDE) && COB_ENABLE_APPLE_MEDIUM_WIDE
 /* Stream one 64-column B panel through the first row tile. Keeping its packed
    copy in the cache lets every subsequent A panel use the existing SME kernel. */
@@ -1740,34 +1764,6 @@ cob_wide_run(int m, int n, int k, const float *a, int lda, const float *b, int l
     return 1;
 }
 
-/* With only two A panels, reading compact B twice can cost less than creating
-   and consuming a packed copy. Keep each output tile live through the full K. */
-__arm_locally_streaming __arm_new("za") static int
-cob_wide_two_panels(int m, int n, int k, const float *a, const float *b,
-                    float *c, float *packed_a, size_t depth)
-{
-    if (svcntsw() != 16) return 0;
-    _Alignas(64) float stage[16 * 64];
-    pack_A_block(a, k, 0, m, 0, k, depth, packed_a, stage);
-
-    for (int col = 0; col < n; col += 64) {
-        const int width = n - col < 64 ? n - col : 64;
-        for (int row = 0; row < m; row += 16) {
-            const int height = m - row < 16 ? m - row : 16;
-            const float *left = packed_a + row * depth;
-            float *dst = c + (size_t)row * n + col;
-            svzero_za();
-            if (width == 64)
-                cob_sme_short_k_tile(k, left, b + col, n, svptrue_c32());
-            else
-                cob_sme_short_k_tile(k, left, b + col, n, svwhilelt_c32_u64(0, (unsigned)width, 4));
-            if (width == 64 && height == 16) store_za(dst, n);
-            else cob_sme_transfer_short_c(height, width, dst, n, 1);
-        }
-    }
-    return 1;
-}
-
 int cob_sgemm_sme_medium_wide(int m, int n, int k, const float *a, int lda,
                              const float *b, int ldb, float *c, int ldc)
 {
@@ -1779,9 +1775,27 @@ int cob_sgemm_sme_medium_wide(int m, int n, int k, const float *a, int lda,
     float *packed = aligned_alloc(64, (a_size + b_size) * sizeof(*packed));
     if (!packed) return 0;
     const int done = direct_b
-        ? cob_wide_two_panels(m, n, k, a, b, c, packed, depth)
+        ? cob_sme_direct_columns(m, n, k, a, lda, b, ldb, c, ldc, packed, depth)
         : cob_wide_run(m, n, k, a, lda, b, ldb, c, ldc, packed, depth, packed + a_size);
     free(packed);
     return done;
 }
 #endif
+
+#include "../../src/cob_sme_pipeline.inc"
+
+int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
+    const float* b, int ldb, float* c, int ldc)
+{
+    if (m >= 17 && m <= 64 && n >= 128 && n <= 2048 && k <= (m > 32 ? 256 : 512)) {
+        _Alignas(128) float ap[32 * 512];
+        return cob_sme_direct_columns(m, n, k, a, lda, b, ldb, c, ldc, ap,
+                                      ((size_t)k + 63) / 64 * 64);
+    }
+    if (m >= 17 && m <= 512 && n >= 256 && k >= 64 &&
+        (m < 256 || n >= 2*m))
+        return cob_sme_stream_columns(m, n, k, a, lda, b, ldb, c, ldc);
+    if (m >= 256 && n >= 128 && k >= 128)
+        return cob_sme_stream_rows(m, n, k, a, lda, b, ldb, c, ldc);
+    return cob_sgemm_sme_packed(256, m, n, k, a, lda, b, ldb, c, ldc);
+}

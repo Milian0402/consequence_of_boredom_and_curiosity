@@ -47,6 +47,7 @@ SME_COMPILER_OK := $(shell $(COB_SME_CC) $(CFLAGS) $(SME_FLAGS) -fsyntax-only $(
 endif
 ifeq ($(SME_COMPILER_OK),yes)
 SME_OBJ := $(BUILD_DIR)/strassen_sme_leaf.o
+APPLE_PIPELINE_TEST := $(BUILD_DIR)/cob_apple_pipeline_test
 SME_DEFINE := -DCOB_WITH_STRASSEN_SME_LEAF=1
 else ifeq ($(COB_STRASSEN_SME),ON)
 $(error COB_STRASSEN_SME=ON needs Apple arm64 and a compiler supporting the SME2 leaf)
@@ -234,7 +235,7 @@ endef
 $(foreach target,$(SME_OUTPUTS),$(eval $(call cob_track_sme_config,$(target))))
 save_sme_config = @printf '%s\n' '$(SME_CONFIG)' > "$@.sme-config"
 
-$(BUILD_DIR)/strassen_sme_leaf.o: $(SME_SRC) | $(BUILD_DIR)
+$(BUILD_DIR)/strassen_sme_leaf.o: $(SME_SRC) src/cob_sme_pipeline.inc | $(BUILD_DIR)
 	$(COB_SME_CC) $(CFLAGS) $(SME_FLAGS) $(APPLE_WIDE_DEFINE) -c $(SME_SRC) -o $@
 	$(save_sme_config)
 
@@ -294,18 +295,24 @@ $(BLAS_LEAF_TEST): tests/test_openblas_winograd.c src/gemm.c include/cob_gemm.h 
 	$(save_sme_config)
 endif
 
+ifneq ($(APPLE_PIPELINE_TEST),)
+$(APPLE_PIPELINE_TEST): tests/test_apple_pipeline.c $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) $(BLAS_LEAF_LIBS) -o $@
+endif
+
 ifneq ($(APPLE_WIDE_TEST),)
 $(APPLE_WIDE_TEST): tests/test_apple_medium_wide.c $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) $(BLAS_LEAF_LIBS) -o $@
 endif
 
-test: $(TEST_BIN) $(STRASSEN_TEST_BIN) $(STRASSEN_SQUARE_TEST_BIN) $(BLAS_LEAF_TEST) $(STREAM_B_TEST) $(APPLE_WIDE_TEST)
+test: $(TEST_BIN) $(STRASSEN_TEST_BIN) $(STRASSEN_SQUARE_TEST_BIN) $(BLAS_LEAF_TEST) $(STREAM_B_TEST) $(APPLE_WIDE_TEST) $(APPLE_PIPELINE_TEST)
 	$(TEST_BIN)
 	$(STRASSEN_TEST_BIN)
 	$(STRASSEN_SQUARE_TEST_BIN)
 	$(BLAS_LEAF_TEST)
 	$(STREAM_B_TEST)
 	$(APPLE_WIDE_TEST)
+	$(APPLE_PIPELINE_TEST)
 
 test-portable-strassen: $(BUILD_DIR)/cob_portable_strassen_test
 	$<
