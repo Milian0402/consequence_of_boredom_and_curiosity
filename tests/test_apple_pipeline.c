@@ -245,9 +245,12 @@ int main(void)
     /* Exercise the fused leaf directly as well as the public selection.
        Odd-sized quadrants, separate strides and more than one K and N block. */
     if (!check(130, 192, 3072, 1, FUSED) || !check(374, 416, 3074, 0, FUSED) ||
+        !check(254, 1024, 130, 1, FUSED) || !check(256, 1024, 128, 1, FUSED) ||
+        !check(258, 1026, 130, 1, FUSED) || !check(292, 1538, 262, 1, FUSED) ||
+        !check(514, 2016, 2114, 0, FUSED) || !check(512, 2050, 4098, 1, FUSED) ||
         !check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 20);
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 26);
     return EXIT_SUCCESS;
 }

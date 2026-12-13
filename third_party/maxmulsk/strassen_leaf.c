@@ -4,7 +4,8 @@
 // https://github.com/UlasSertan/MaxMulSK/blob/7473af234eeaa79061bcc693acca77ad8a4e9c75/sme/v5/sme-1x4-fusedpack-v51.cpp
 // COB changes: C11 entry point for strided Strassen half-products, fixed
 // blocking, predicated partial B panels, packed Strassen sums and overlapped
-// operand packing in src/cob_sme_pipeline.inc. See LICENSE and NOTICE in this directory.
+// operand packing in src/cob_sme_pipeline.inc and src/cob_sme_strassen.inc.
+// See LICENSE and NOTICE in this directory.
 
 #include <arm_sme.h>
 #include <arm_sve.h>
@@ -1178,135 +1179,6 @@ COB_SME_INLINE void fused_pack_b(const float* src, ptrdiff_t delta, int sign, si
     }
 }
 
-typedef struct {
-    size_t m, n, k, kc, nc, lda, ldb, ldc;
-    float* packed_a;
-    float* packed_b;
-    float* product;
-} FusedWorkspace;
-
-#ifndef COB_FUSED_MC
-#define COB_FUSED_MC 128
-#endif
-
-/* Reuse the packed sum of A across all column blocks. The last two
-   products add directly to the accumulated output quadrants. */
-__attribute__((noinline))
-static void fused_product(FusedWorkspace* w, const float* a, const float* a2, int add_a,
-    const float* b, const float* b2, int add_b, float* c, size_t ldc, bool accumulate)
-    __arm_streaming __arm_inout("za")
-{
-    const size_t m = w->m, n = w->n, k = w->k, kc = w->kc, nc = w->nc;
-    const ptrdiff_t da = a2 ? a2 - a : 0, db = b2 ? b2 - b : 0;
-    PfCursor cursor = {0};
-    _Alignas(64) float scratch[16*64];
-    for (size_t kk = 0; kk < k; kk += kc) {
-        size_t klen = min_size(kc, k - kk);
-        if (add_a == 0) fused_pack_a(a, 0, 0, w->lda, m, kk, klen, kc, w->packed_a);
-        else if (add_a > 0) fused_pack_a(a, da, 1, w->lda, m, kk, klen, kc, w->packed_a);
-        else fused_pack_a(a, da, -1, w->lda, m, kk, klen, kc, w->packed_a);
-        for (size_t jj = 0; jj < n; jj += nc) {
-            size_t nn = min_size(nc, n - jj);
-            if (add_b == 0) fused_pack_b(b, 0, 0, w->ldb, jj, nn, kk, klen, kc, w->packed_b);
-            else if (add_b > 0) fused_pack_b(b, db, 1, w->ldb, jj, nn, kk, klen, kc, w->packed_b);
-            else fused_pack_b(b, db, -1, w->ldb, jj, nn, kk, klen, kc, w->packed_b);
-            for (size_t i = 0; i < m; i += COB_FUSED_MC) {
-                const size_t mm = min_size(COB_FUSED_MC, m - i);
-                compute_block(c, ldc, i, mm, jj, nn, klen,
-                    kk == 0 && !accumulate, kc, kc, w->packed_a + i * kc,
-                    w->packed_b, scratch, &cursor);
-            }
-        }
-    }
-}
-
-__arm_locally_streaming __arm_new("za")
-static int fused_tiles(FusedWorkspace* w, const float* a, const float* b, float* c)
-{
-    if (svcntsw() != 16) return 0;
-    const size_t m = w->m, n = w->n, k = w->k, ldc = w->ldc;
-    const float *a11 = a, *a12 = a + k, *a21 = a + m*w->lda, *a22 = a21 + k;
-    const float *b11 = b, *b12 = b + n, *b21 = b + k*w->ldb, *b22 = b21 + n;
-    float *c11 = c, *c12 = c + n, *c21 = c + m*ldc, *c22 = c21 + n;
-    /* Form M1 - M2 directly. A large M4 can destroy this difference
-       if it is added to both terms before the subtraction. */
-    fused_product(w, a21, a22, 1, b11, NULL, 0, c21, ldc, false);
-    fused_product(w, a11, NULL, 0, b12, b22, -1, c12, ldc, false);
-    fused_product(w, a22, NULL, 0, b21, b11, -1, c11, ldc, false);
-    fused_product(w, a11, a22, 1, b11, b22, 1, c22, ldc, false);
-    for (size_t i = 0; i < m; ++i) {
-        for (size_t j = 0; j < n; j += 16) {
-            const svbool_t pg = svwhilelt_b32_u64(j, n);
-            size_t pos = i*ldc + j;
-            svfloat32_t m1 = svld1_f32(pg, c22+pos), m2 = svld1_f32(pg, c21+pos);
-            svfloat32_t m4 = svld1_f32(pg, c11+pos), m3 = svld1_f32(pg, c12+pos);
-            svst1_f32(pg, c11+pos, svadd_f32_x(pg, m1, m4));
-            svst1_f32(pg, c21+pos, svadd_f32_x(pg, m2, m4));
-            svst1_f32(pg, c22+pos, svadd_f32_x(pg, svsub_f32_x(pg, m1, m2), m3));
-        }
-    }
-    /* Complete M5 before adding it to C12 and subtracting it from C11.
-       A single column block of temporary output is enough, independent
-       of the number of depth panels. */
-    FusedWorkspace slab = *w;
-    for (size_t col = 0; col < n; col += w->nc) {
-        slab.n = min_size(w->nc, n - col);
-        float* tmp = w->product;
-        fused_product(&slab, a11, a12, 1, b22 + col, NULL, 0, tmp, w->nc, false);
-        for (size_t i = 0; i < m; ++i) {
-            for (size_t j = 0; j < slab.n; j += 16) {
-                const svbool_t pg = svwhilelt_b32_u64(j, slab.n);
-                size_t pos = i*ldc + col + j;
-                svfloat32_t p = svld1_f32(pg, tmp + i*w->nc + j);
-                svst1_f32(pg, c11+pos, svsub_f32_x(pg, svld1_f32(pg, c11+pos), p));
-                svst1_f32(pg, c12+pos, svadd_f32_x(pg, svld1_f32(pg, c12+pos), p));
-            }
-        }
-    }
-    fused_product(w, a21, a11, -1, b11, b12, 1, c22, ldc, true);
-    fused_product(w, a12, a22, -1, b21, b22, 1, c11, ldc, true);
-    return 1;
-}
-
-#ifndef COB_FUSED_KC
-#define COB_FUSED_KC 1024
-#endif
-#ifndef COB_FUSED_NC
-#define COB_FUSED_NC 1024
-#endif
-#if COB_FUSED_MC < 16 || COB_FUSED_MC % 16 || COB_FUSED_NC < 64 || COB_FUSED_NC % 64 || \
-    COB_FUSED_KC < 64 || COB_FUSED_KC % 64
-#error "Fused blocks require 16-row, 64-column and 64-depth alignment"
-#endif
-
-int cob_sgemm_sme_fused_tiles(int rows, int cols, int depth, const float* a, int lda,
-    const float* b, int ldb, float* c, int ldc)
-{
-    if (rows < 32 || cols < 32 || depth < 128 || rows > 16384 || cols > 16384 ||
-        depth > 32768 || rows%2 || cols%2 || depth%2) return 0;
-    const size_t m = rows/2, n = cols/2, k = depth/2;
-    /* Balance the last two blocks instead of ending on a narrow panel. */
-    const size_t kparts = (k+COB_FUSED_KC-1)/COB_FUSED_KC;
-    const size_t kc = (k+64*kparts-1)/(64*kparts)*64;
-    const size_t nparts = (n+COB_FUSED_NC-1)/COB_FUSED_NC;
-    const size_t nc = (n+64*nparts-1)/(64*nparts)*64;
-    const size_t packed_a = (m+15)/16*16*kc, packed_b = nc*kc;
-    float* workspace = aligned_alloc(64, (packed_a + packed_b + m * nc) * sizeof(float));
-    if (!workspace) return 0;
-    FusedWorkspace w = {m, n, k, kc, nc, (size_t)lda, (size_t)ldb, (size_t)ldc,
-                        workspace, workspace + packed_a, workspace + packed_a + packed_b};
-    int ok = fused_tiles(&w, a, b, c);
-    free(workspace);
-    return ok;
-}
-
-int cob_sgemm_strassen_fused_square(int n, const float* a, int lda,
-    const float* b, int ldb, float* c, int ldc)
-{
-    if (n < 128 || n % 128 != 0) return 0;
-    return cob_sgemm_sme_fused_tiles(n, n, n, a, lda, b, ldb, c, ldc);
-}
-
 /* Move four independent source rows into ZA in one instruction. Reading four
    columns back as a vector group writes 64 packed floats with a single store. */
 COB_SME_INLINE void
@@ -1748,6 +1620,7 @@ int cob_sgemm_sme_medium_wide(int m, int n, int k, const float *a, int lda,
 #endif
 
 #include "../../src/cob_sme_pipeline.inc"
+#include "../../src/cob_sme_strassen.inc"
 #include "../../src/cob_sme_wide.inc"
 
 int cob_sgemm_sme_few_rows(int m, int n, int k, const float *a, int lda, const float *b, int ldb,

@@ -3701,8 +3701,6 @@ static void cob_strassen_merge_product(
 #if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME)
 extern int cob_sgemm_sme_fused_tiles(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc);
-extern int cob_sgemm_strassen_fused_square(int n, const float* a, int lda,
-    const float* b, int ldb, float* c, int ldc);
 extern int cob_sgemm_strassen_sme_leaf(int m, int n, int k,
     const float* a, int lda, const float* b, int ldb, float* c, int ldc);
 #endif
@@ -3885,17 +3883,6 @@ static int cob_winograd_product(int m, int n, int k, const float* a, int lda,
 
 #endif
 
-#if defined(COB_USE_APPLE_AMX) && defined(COB_USE_APPLE_SME) && defined(COB_WITH_STRASSEN_SME_LEAF)
-/* Selected only when all three child dimensions match. */
-static int cob_strassen_fused_square_child(int m, int n, int k, const float* a, int lda,
-    const float* b, int ldb, float* c, int ldc)
-{
-    (void)m;
-    (void)k;
-    return cob_sgemm_strassen_fused_square(n, a, lda, b, ldb, c, ldc);
-}
-#endif
-
 static int cob_sgemm_rowmajor_strassen1(
     int m,
     int n,
@@ -3951,9 +3938,6 @@ static int cob_sgemm_rowmajor_strassen1(
     int (*const cob_strassen_leaf)(int, int, int, const float*, int,
         const float*, int, float*, int) =
 #if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME)
-        legacy_geometry && m == n && n == k && n >= 8192 &&
-        n <= 16384 && n % 256 == 0 && cob_apple_sme2p1_available() ?
-            cob_strassen_fused_square_child :
         nh % 64 == 0 && cob_apple_sme2p1_available() ?
             cob_sgemm_strassen_sme_leaf :
 #endif
@@ -4248,7 +4232,7 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
        Apple depth check, pick one position within each equal stratum.
        The HK15 check keeps its midpoint rule. */
     int picks[64];
-    double rhs[64][16], norm_b[16] = {0};
+    double rhs[64][16], norm_b[16] = {0}, abs_b[16] = {0};
     for (int t = 0; t < depths; ++t) {
         const uint32_t mix = (t + 1u) * UINT32_C(0x9e3779b9);
         const int p = check_depth
@@ -4260,16 +4244,18 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
             const double y = b[(size_t)p*ldb+col];
             rhs[t][j] = y;
             norm_b[j] += y*y;
+            if (check_depth && depths == 64) abs_b[j] += __builtin_fabs(y);
         }
     }
     int hits = 0, parallel = 0, aligned = 0, empty = 0;
     for (int i = 0; i < rows; ++i) {
         const int row = (int)((size_t)(2*i+1)*m/(2*rows));
         const float* lhs = a+(size_t)row*lda;
-        double dot[16] = {0}, norm_a = 0.;
+        double dot[16] = {0}, abs_a = 0., norm_a = 0.;
         for (int t = 0; t < depths; ++t) {
             const double x = lhs[picks[t]];
             norm_a += x*x;
+            if (check_depth && depths == 64) abs_a += __builtin_fabs(x);
             for (int j = 0; j < cols; ++j) dot[j] += x*rhs[t][j];
         }
         empty += norm_a == 0.;
@@ -4277,7 +4263,14 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
             const double sq = dot[j]*dot[j], norms = norm_a*norm_b[j];
             if (sq > 0.25*norms) ++hits;
             if (check_depth && (sq > 0.0625*norms || sq > 0.01*depths*depths)) ++aligned;
-            if (sq > 0.81*norms && ++parallel == required) return COB_DOTS_PARALLEL;
+            /* Oppositely signed blocks can cancel in the sampled dot
+               while rounding coherently inside each subproduct. Detect
+               low variation in both magnitudes via mean^2 / mean square.
+               The absolute sums are zero outside the long Apple check. */
+            const int uniform = abs_a*abs_a > 0.92*depths*norm_a &&
+                abs_b[j]*abs_b[j] > 0.92*depths*norm_b[j];
+            if ((sq > 0.81*norms || uniform) && ++parallel == required)
+                return COB_DOTS_PARALLEL;
         }
     }
     /* Mostly empty matrices can have isolated entries on radically
@@ -4313,7 +4306,9 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
     enum cob_dot_pattern pattern;
     if (k < 1536)
         pattern = cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 16, 1);
-    else if (m < 16 || n < 64)
+    /* Retain the depth coverage on small outputs but sample fewer
+       row/column pairs to bound setup relative to the product. */
+    else if (m < 16 || n < 64 || (size_t)m*n <= 65536)
         pattern = cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 64, 1);
     else
         pattern = cob_sample_dots(m, n, k, a, lda, b, ldb, 16, 64, 1);
@@ -4370,14 +4365,13 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
     return 1;
 }
 
-/* Preserve the two-level schedule on large aligned squares. The one-level
-   kernel handles partial panels and independent leading dimensions. */
+/* Let the streaming kernel choose one or two levels. It accepts
+   independent strides and can finish a partial row or column panel. */
 #if COB_SGEMM_STRASSEN1
 static int cob_sme_try_fused(int m, int n, int k, const float *a, int lda,
     const float *b, int ldb, float *c, int ldc)
 {
     const int square = m == n && n == k;
-    if (square && n >= 8192 && n % 256 == 0 && lda == k && ldb == n) return 0;
 #if defined(COB_SGEMM_STRASSEN1_MIN_DIM_DEFAULTED) && defined(COB_SGEMM_STRASSEN1_SQUARE_MIN_DIM_DEFAULTED)
     const int square_min = 2560;
 #else

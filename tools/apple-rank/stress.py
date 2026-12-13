@@ -29,6 +29,10 @@ ADDITIONAL = ((256, 512, 5551), (64, 512, 32768), (71, 189, 48344),
               (128, 256, 65536), (1, 128, 65536), (1024, 256, 8192),
               (257, 63, 32768), (128, 128, 24575))
 CONSTANTS = ((4096, 4096, 4096), (513, 515, 1025), (1, 128, 65536))
+# Whole-dot cosines can miss near-parallel halves or quarters that
+# cancel. Both one- and two-level products are sensitive to this case.
+BANDS = ((3072, 2, 3277 / 8192), (4096, 4, 6555 / 16384),
+         (6656, 4, 6555 / 16384), (6656, 8, 6555 / 16384))
 I, P, D = ct.c_int, ct.c_void_p, ct.c_double
 
 
@@ -120,6 +124,15 @@ def main():
         # Keep the reference in binary64 even under NumPy scalar promotion.
         ref = np.float64(k * (0.5 + 2 ** -16))
         ok &= measure(out, methods, "constant", a, b, ref)
+    for n, bands, value in BANDS:
+        odd = (np.arange(n) // (n // bands)) % 2 == 1
+        signs = np.where(odd, -1., 1.)[:, None]
+        a = (signs * np.where(odd, -.25, .375)).astype(np.float32)
+        b = np.full((n, n), value, dtype=np.float32)
+        # Each row has n/2 copies of each exactly representable term.
+        ref = signs * (n / 2 * (.375 - .25) * value)
+        ok &= measure(out, methods, f"bands_{bands}", a, b, ref)
+        del a, b, ref
     return 0 if ok else 1
 
 

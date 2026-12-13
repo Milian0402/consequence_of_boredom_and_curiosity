@@ -9,6 +9,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+extern int cob_sgemm_sme_fused_tiles(int, int, int, const float *, int, const float *, int, float *,
+                                      int);
+
 struct matrix {
     float *base, *data;
     size_t bytes;
@@ -52,7 +55,7 @@ static struct matrix allocate(int rows, int cols, int left, char kind)
     return x;
 }
 
-static int product(int m, int n, int k, int left)
+static int product(int m, int n, int k, int left, int direct)
 {
     struct matrix a = allocate(m, k, left, 'a'), b = allocate(k, n, left, 'b'),
                   c = allocate(m, n, left, 'c');
@@ -60,7 +63,12 @@ static int product(int m, int n, int k, int left)
     for (int r = 0; r < 5; ++r)
         for (int j = 0; j < 7; ++j)
             for (int p = 0; p < k; ++p) ref[r][j] += (double)value(r, p, 19) * value(j, p, 47);
-    cob_sgemm_rowmajor(m, n, k, a.data, a.stride, b.data, b.stride, c.data, c.stride);
+    if (direct) {
+        check(cob_sgemm_sme_fused_tiles(m, n, k, a.data, a.stride, b.data, b.stride, c.data,
+                                         c.stride), "direct fused product");
+    } else {
+        cob_sgemm_rowmajor(m, n, k, a.data, a.stride, b.data, b.stride, c.data, c.stride);
+    }
     int ok = 1;
     for (int i = 0; i < m && ok; ++i)
         for (int j = 0; j < n; ++j)
@@ -80,7 +88,7 @@ static int product(int m, int n, int k, int left)
 static void *small_stack(void *unused)
 {
     (void)unused;
-    int ok = product(11, 513, 1577, 0) && product(87, 181, 1024, 1);
+    int ok = product(11, 513, 1577, 0, 0) && product(87, 181, 1024, 1, 0);
     const int m = 33, n = 75, k = 2048;
     float *a = malloc(m*k*sizeof(*a)), *b = malloc(k*n*sizeof(*b));
     float *c = malloc(m*n*sizeof(*c));
@@ -117,6 +125,7 @@ int main(void)
 {
     check_stack();
     const int shapes[][3] = {
+        {6656, 6656, 6656}, {7168, 5632, 8064}, {7424, 6912, 8192}, {3584, 3200, 3841},
         {2, 2, 9},         {2, 16, 16},       {3, 32, 48},       {4, 33, 47},
         {5, 47, 42},       {9, 15, 13},       {15, 48, 48},      {16, 2, 47},
         {17, 16, 48},      {32, 9, 41},       {33, 13, 14},      {48, 16, 47},
@@ -156,7 +165,11 @@ int main(void)
     const size_t count = sizeof(shapes) / sizeof(*shapes);
     for (size_t i = 0; i < count; ++i)
         for (int left = 0; left <= 1; ++left)
-            if (!product(shapes[i][0], shapes[i][1], shapes[i][2], left)) return EXIT_FAILURE;
-    printf("Guard pages passed %zu cases\n", 2 * count);
+            if (!product(shapes[i][0], shapes[i][1], shapes[i][2], left, 0)) return EXIT_FAILURE;
+    /* Also bypass public input classification to exercise the two-level
+       fused path directly with odd numbers of 128-element groups. */
+    for (int left = 0; left <= 1; ++left)
+        if (!product(7424, 6912, 8064, left, 1)) return EXIT_FAILURE;
+    printf("Guard pages passed %zu cases\n", 2 * count + 2);
     return EXIT_SUCCESS;
 }
