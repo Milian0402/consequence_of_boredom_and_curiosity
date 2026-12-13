@@ -4236,7 +4236,7 @@ extern int cob_sgemm_sme_one_column(int m, int k, const float* a, int lda,
    cosines to avoid square roots. Highly aligned inputs can round in the
    same direction repeatedly, even in a classical product. This is a risk
    estimate, not a forward-error bound. */
-enum cob_dot_pattern { COB_DOTS_MIXED, COB_DOTS_COHERENT, COB_DOTS_PARALLEL };
+enum cob_dot_pattern { COB_DOTS_MIXED, COB_DOTS_COHERENT, COB_DOTS_PARALLEL, COB_DOTS_SPARSE };
 
 static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, int lines, int depths, int check_depth)
@@ -4262,7 +4262,7 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
             norm_b[j] += y*y;
         }
     }
-    int hits = 0, parallel = 0, aligned = 0;
+    int hits = 0, parallel = 0, aligned = 0, empty = 0;
     for (int i = 0; i < rows; ++i) {
         const int row = (int)((size_t)(2*i+1)*m/(2*rows));
         const float* lhs = a+(size_t)row*lda;
@@ -4272,12 +4272,20 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
             norm_a += x*x;
             for (int j = 0; j < cols; ++j) dot[j] += x*rhs[t][j];
         }
+        empty += norm_a == 0.;
         for (int j = 0; j < cols; ++j) {
             const double sq = dot[j]*dot[j], norms = norm_a*norm_b[j];
             if (sq > 0.25*norms) ++hits;
             if (check_depth && (sq > 0.0625*norms || sq > 0.01*depths*depths)) ++aligned;
             if (sq > 0.81*norms && ++parallel == required) return COB_DOTS_PARALLEL;
         }
+    }
+    /* Mostly empty matrices can have isolated entries on radically
+       different scales. Avoid mixing quadrants and shorten the sums. */
+    if (check_depth && m >= 17 && n > 1) {
+        int empty_cols = 0;
+        for (int j = 0; j < cols; ++j) empty_cols += norm_b[j] == 0.;
+        if (empty * 2 >= rows || empty_cols * 2 >= cols) return COB_DOTS_SPARSE;
     }
     /* With many terms even moderate correlation can bias an entire
        tile. Vector products have few independent samples, so use
@@ -4310,6 +4318,8 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
     else
         pattern = cob_sample_dots(m, n, k, a, lda, b, ldb, 16, 64, 1);
     if (pattern == COB_DOTS_MIXED) return 0;
+    if (pattern == COB_DOTS_SPARSE)
+        return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc, 512);
     if (pattern == COB_DOTS_PARALLEL) {
         int f64 = 0;
         size_t size = sizeof(f64);
@@ -4376,8 +4386,16 @@ static int cob_sme_try_fused(int m, int n, int k, const float *a, int lda,
 #if defined(COB_USE_RECTANGULAR_STRASSEN)
     if (square) {
         if (n < square_min) return 0;
-    } else if (!cob_strassen_rectangle_is_eligible(m, n, k)) {
-        return 0;
+    } else {
+#if !defined(COB_SGEMM_STRASSEN1_MIN_DIM_DEFAULTED)
+        /* Keep an explicit crossover for the compact balanced products
+           governed by the legacy Strassen dispatcher. */
+        const int small = cob_min_i32(m, cob_min_i32(n, k));
+        const int large = m > n ? (m > k ? m : k) : (n > k ? n : k);
+        if (small < COB_SGEMM_STRASSEN1_MIN_DIM && 3*(int64_t)large <= 4*(int64_t)small &&
+            lda == k && ldb == n && ((m | n | k) & 63) == 0) return 0;
+#endif
+        if (!cob_strassen_rectangle_is_eligible(m, n, k)) return 0;
     }
 #else
     if (!square || n < square_min || n % 128 != 0) return 0;

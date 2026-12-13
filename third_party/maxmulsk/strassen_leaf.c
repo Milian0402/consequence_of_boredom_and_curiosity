@@ -1180,6 +1180,7 @@ typedef struct {
     size_t m, n, k, kc, nc, lda, ldb, ldc;
     float* packed_a;
     float* packed_b;
+    float* product;
 } FusedWorkspace;
 
 #ifndef COB_FUSED_MC
@@ -1225,10 +1226,8 @@ static int fused_tiles(FusedWorkspace* w, const float* a, const float* b, float*
     const float *a11 = a, *a12 = a + k, *a21 = a + m*w->lda, *a22 = a21 + k;
     const float *b11 = b, *b12 = b + n, *b21 = b + k*w->ldb, *b22 = b21 + n;
     float *c11 = c, *c12 = c + n, *c21 = c + m*ldc, *c22 = c21 + n;
-    /* M1 through M4 have only three independent contributions. Keep
-       S14 = M1 + M4 in C11, S24 = M2 + M4 in C21 and M3 in C12.
-       This frees C22 for M5, avoiding a full half-size product buffer.
-       Recover M1 - M2 as S14 - S24 before the last two products. */
+    /* Form M1 - M2 directly. A large M4 can destroy this difference
+       if it is added to both terms before the subtraction. */
     fused_product(w, a21, a22, 1, b11, NULL, 0, c21, ldc, false);
     fused_product(w, a11, NULL, 0, b12, b22, -1, c12, ldc, false);
     fused_product(w, a22, NULL, 0, b21, b11, -1, c11, ldc, false);
@@ -1238,21 +1237,28 @@ static int fused_tiles(FusedWorkspace* w, const float* a, const float* b, float*
             const svbool_t pg = svwhilelt_b32_u64(j, n);
             size_t pos = i*ldc + j;
             svfloat32_t m1 = svld1_f32(pg, c22+pos), m2 = svld1_f32(pg, c21+pos);
-            svfloat32_t m4 = svld1_f32(pg, c11+pos);
+            svfloat32_t m4 = svld1_f32(pg, c11+pos), m3 = svld1_f32(pg, c12+pos);
             svst1_f32(pg, c11+pos, svadd_f32_x(pg, m1, m4));
             svst1_f32(pg, c21+pos, svadd_f32_x(pg, m2, m4));
+            svst1_f32(pg, c22+pos, svadd_f32_x(pg, svsub_f32_x(pg, m1, m2), m3));
         }
     }
-    fused_product(w, a11, a12, 1, b22, NULL, 0, c22, ldc, false);
-    for (size_t i = 0; i < m; ++i) {
-        for (size_t j = 0; j < n; j += 16) {
-            const svbool_t pg = svwhilelt_b32_u64(j, n);
-            size_t pos = i*ldc+j;
-            svfloat32_t s14 = svld1_f32(pg, c11+pos), s24 = svld1_f32(pg, c21+pos);
-            svfloat32_t m3 = svld1_f32(pg, c12+pos), m5 = svld1_f32(pg, c22+pos);
-            svst1_f32(pg, c11+pos, svsub_f32_x(pg, s14, m5));
-            svst1_f32(pg, c12+pos, svadd_f32_x(pg, m3, m5));
-            svst1_f32(pg, c22+pos, svadd_f32_x(pg, svsub_f32_x(pg, s14, s24), m3));
+    /* Complete M5 before adding it to C12 and subtracting it from C11.
+       A single column block of temporary output is enough, independent
+       of the number of depth panels. */
+    FusedWorkspace slab = *w;
+    for (size_t col = 0; col < n; col += w->nc) {
+        slab.n = min_size(w->nc, n - col);
+        float* tmp = w->product;
+        fused_product(&slab, a11, a12, 1, b22 + col, NULL, 0, tmp, w->nc, false);
+        for (size_t i = 0; i < m; ++i) {
+            for (size_t j = 0; j < slab.n; j += 16) {
+                const svbool_t pg = svwhilelt_b32_u64(j, slab.n);
+                size_t pos = i*ldc + col + j;
+                svfloat32_t p = svld1_f32(pg, tmp + i*w->nc + j);
+                svst1_f32(pg, c11+pos, svsub_f32_x(pg, svld1_f32(pg, c11+pos), p));
+                svst1_f32(pg, c12+pos, svadd_f32_x(pg, svld1_f32(pg, c12+pos), p));
+            }
         }
     }
     fused_product(w, a21, a11, -1, b11, b12, 1, c22, ldc, true);
@@ -1283,10 +1289,10 @@ int cob_sgemm_sme_fused_tiles(int rows, int cols, int depth, const float* a, int
     const size_t nparts = (n+COB_FUSED_NC-1)/COB_FUSED_NC;
     const size_t nc = (n+64*nparts-1)/(64*nparts)*64;
     const size_t packed_a = (m+15)/16*16*kc, packed_b = nc*kc;
-    float* workspace = aligned_alloc(64, (packed_a + packed_b) * sizeof(float));
+    float* workspace = aligned_alloc(64, (packed_a + packed_b + m * nc) * sizeof(float));
     if (!workspace) return 0;
     FusedWorkspace w = {m, n, k, kc, nc, (size_t)lda, (size_t)ldb, (size_t)ldc,
-                        workspace, workspace + packed_a};
+                        workspace, workspace + packed_a, workspace + packed_a + packed_b};
     int ok = fused_tiles(&w, a, b, c);
     free(workspace);
     return ok;

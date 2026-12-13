@@ -98,6 +98,68 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
     return ok;
 }
 
+/* M4 must not contaminate the subtraction M1 - M2 in C22. With the
+   identity on the left, check every entry, including off-diagonal zeros.
+   Moving the large term to B11 also checks the public sparse fallback. */
+static int check_cancellation(void)
+{
+    enum { n = 2560, h = n / 2, ld = n + 3 };
+    const size_t size = (size_t)n * ld;
+    float *a = matrix(size), *b = matrix(size), *c = matrix(size);
+    for (int i = 0; i < n; ++i) {
+        memset(a + i * ld, 0, n * sizeof(float));
+        memset(b + i * ld, 0, n * sizeof(float));
+        a[i * ld + i] = 1.f;
+    }
+    b[h * ld + h] = 1.f;
+    int ok = 1;
+    for (int pass = 0; pass < 3 && ok; ++pass) {
+        b[h * ld] = pass == 2 ? 0.f : 0x1p26f;
+        b[0] = pass == 2 ? 0x1p26f : 0.f;
+        for (size_t i = 0; i < size; ++i) c[i] = NAN;
+        if (pass == 0)
+            ok = cob_sgemm_sme_fused_tiles(n, n, n, a, ld, b, ld, c, ld);
+        else
+            cob_sgemm_rowmajor(n, n, n, a, ld, b, ld, c, ld);
+        for (int i = 0; i < n && ok; ++i) {
+            for (int j = 0; j < ld; ++j) {
+                size_t pos = (size_t)i * ld + j;
+                if (j < n ? c[pos] != b[pos] : !isnan(c[pos])) {
+                    fprintf(stderr, "Cancellation test %d at (%d,%d) got %g, expected %g\n", pass,
+                            i, j, c[pos], b[pos]);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        ok = ok && intact(a, size) && intact(b, size) && intact(c, size);
+    }
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
+/* A single occupied row can escape the correlation sample. The product
+   of these dyadic fractions is exact over a 1024-term sum in FP32. */
+static int check_isolated_row(void)
+{
+    enum { n = 256, k = 2048 };
+    float *a = matrix(n * k), *b = matrix(k * n), *c = matrix(n * n);
+    memset(a, 0, n * k * sizeof(float));
+    for (int j = 0; j < k; ++j) a[j] = 5.f / 16;
+    for (int j = 0; j < k * n; ++j) b[j] = 3277.f / 16384;
+    cob_sgemm_rowmajor(n, n, k, a, k, b, n, c, n);
+    int ok = intact(a, n * k) && intact(b, k * n) && intact(c, n * n);
+    for (int i = 0; i < n * n && ok; ++i)
+        if (c[i] != (i < n ? 128.0078125f : 0.f)) ok = 0;
+    if (!ok) fprintf(stderr, "Isolated row first entry %.9g, expected 128.0078125\n", c[0]);
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
 int main(void)
 {
     int sme = 0;
@@ -106,6 +168,7 @@ int main(void)
         puts("Skipping Apple pipeline tests on a CPU without SME2.1");
         return EXIT_SUCCESS;
     }
+    if (!check_isolated_row() || !check_cancellation()) return EXIT_FAILURE;
     const int cases[][3] = {
         {512, 2048, 512},  {1024, 1024, 1024}, {1025, 1473, 1539}, {768, 3136, 1665},
         {369, 896, 1321},  {512, 801, 1479},   {512, 481, 1913},   {445, 1055, 2115},
@@ -172,6 +235,6 @@ int main(void)
         !check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 16);
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 20);
     return EXIT_SUCCESS;
 }
