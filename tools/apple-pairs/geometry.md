@@ -31,3 +31,19 @@ python3 tools/apple-pairs/recheck.py build/geometry
 ```
 
 Add `--panel NAME` to select one group. Replaying a group regenerates the sizes and verifies the exact timing order, accuracy and CPU use. A measurement can resume across completed compressed seed files. An incomplete uncompressed file stops the run for inspection.
+
+## Additional controls
+
+The first inference run showed a weakness on matrix-vector products. The separate [control lists](controls.py) extend the comparison to narrow outputs. They leave the original seven groups of 492 sizes and the earlier ranking intact. Run the controls in a separate directory.
+
+```sh
+python3 tools/apple-pairs/recheck.py build/controls --controls --build build/followup --earlier build/initial --table
+python3 tools/apple-pairs/recheck.py build/controls --controls
+```
+
+- `vectors` adds 96 shapes, with one to four output columns and three bands for the size of A. Half have M divisible by 16 and K divisible by 64. The remainder have partial row and depth tiles. The shapes are distinct from the original eight lists.
+- `device` and `server` repeat the [DeepBench inference dimensions](../apple-rank/README.md). Together with `vectors` they use 100 million multiply-adds per batch, with at least one full multiplication. This shortens batches for memory-bound products. Compare methods within this experiment.
+- `compact`, `rotating` and `large` repeat the corresponding controls with the original batch sizes. The rotating group keeps its wider input range and changing buffers.
+- Each panel uses the four follow-up seeds and all 14 original rival configurations except `large`. For that single large square, compare MaxMulSK, MpGEMM, Accelerate CBLAS, Eigen, KleidiAI elastic and upstream OpenBLAS. The `base` column always identifies the first measured implementation from December.
+
+Use `--panel NAME` instead of `--controls` to run any one of the six panels.

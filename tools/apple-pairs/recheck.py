@@ -6,6 +6,7 @@ from pathlib import Path
 from statistics import geometric_mean
 
 import balanced
+import controls
 from geometry import PANELS, generate
 from pairs import COB, RIVALS, digest, manifest, require, verify
 
@@ -16,6 +17,8 @@ HERE = Path(__file__).resolve().parent
 
 
 def setup(name):
+    if name in controls.CONTROLS:
+        return controls.setup(name)
     cases = [row.strip() for row in generate(name)]
     methods = ("cob", "base", "maxmul", "openblas")
     if name not in ("fringe", "blocks"):
@@ -30,7 +33,7 @@ def common():
 
 
 def sources():
-    files = [HERE / p for p in ("recheck.py", "geometry.py", "balanced.py", "pairs.py")]
+    files = [HERE / p for p in ("recheck.py", "geometry.py", "balanced.py", "pairs.py", "controls.py")]
     files += [balanced.RANK / name for name in ("bench.cpp", "score.py")]
     files += list(balanced.RANK.glob("*.txt"))
     return {p.name: digest(p) for p in files}
@@ -63,7 +66,7 @@ def compare(name, folder, build, earlier, table):
     rows = balanced.replay(name, folder, cases, SEEDS, methods, work, table)
     previous = common()
     fresh = [r for r in rows if (r["m"], r["n"], r["k"]) not in previous]
-    if len(fresh) < len(rows):
+    if fresh and len(fresh) < len(rows):
         for key in ("speed", "base"):
             ratios = [r[key] for r in fresh]
             print(f"{key} excluding overlap {geometric_mean(ratios):.5f}  "
@@ -75,7 +78,9 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     parser.add_argument("--build", type=Path)
     parser.add_argument("--earlier", type=Path)
-    parser.add_argument("--panel", choices=PANELS)
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--panel", choices=(*PANELS, *controls.CONTROLS))
+    choice.add_argument("--controls", action="store_true")
     parser.add_argument("--table", action="store_true")
     args = parser.parse_args()
     require(bool(args.build) == bool(args.earlier), "provide both builds to measure")
@@ -85,7 +90,8 @@ if __name__ == "__main__":
         verify(args.build)
         verify(args.earlier)
     prepare(args.folder, args.build, args.earlier)
-    for panel in [args.panel] if args.panel else PANELS:
+    selected = controls.CONTROLS if args.controls else PANELS
+    for panel in [args.panel] if args.panel else selected:
         compare(panel, args.folder, args.build, args.earlier, args.table)
     if args.build:
         verify(args.build)

@@ -29,7 +29,8 @@ def measure(name, folder, primary, cases, seeds, entries, work, extra_env=None):
         print(name, seed, len(cases), "shapes", count, "entries", flush=True)
         lines = cases if seed % 2 else cases[::-1]
         with path.open("xb") as out:
-            subprocess.run(["./bench", str(seed), str(count), str(work), *methods],
+            command = ["./bench", "--rotate"] if name == "rotating" else ["./bench"]
+            subprocess.run([*command, str(seed), str(count), str(work), *methods],
                            input=("\n".join(lines) + "\n").encode(), cwd=primary, env=env,
                            stdout=out, check=True)
         with packed.open("xb") as target:

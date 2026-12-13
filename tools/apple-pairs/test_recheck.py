@@ -32,6 +32,25 @@ class RecheckTests(unittest.TestCase):
         self.assertEqual(len(all_shapes), 492)
         self.assertEqual(len(all_shapes & common()), 3)
 
+    def test_controls(self):
+        for name, count in (("compact", 16), ("large", 1), ("rotating", 9),
+                            ("device", 13), ("server", 69), ("vectors", 96)):
+            rows, names, work = setup(name)
+            self.assertEqual(len(rows), count)
+            self.assertEqual(len(names), 8 if name == "large" else 16)
+            self.assertEqual(len(set(names)), len(names))
+            self.assertEqual(names[:2], ("cob", "base"))
+            self.assertEqual(work, 10**8 if name in ("device", "server", "vectors") else 4 * 10**9)
+        vectors = {tuple(r.split()[1:]) for r in setup("vectors")[0]}
+        self.assertEqual(len(vectors), 96)
+        self.assertFalse(vectors & common())
+        for n in range(1, 5):
+            cases = [(int(m), int(k)) for m, width, k in vectors if int(width) == n]
+            for low, high in ((2**12, 2**17), (2**17, 2**21), (2**21, 2**25)):
+                band = [(m, k) for m, k in cases if low < m*k <= high]
+                self.assertEqual(len(band), 8)
+                self.assertEqual(sum(m % 16 == 0 and k % 64 == 0 for m, k in band), 4)
+
     def simulate(self, bad=False):
         methods = ("cob", "base", "maxmul", "openblas")
         with tempfile.TemporaryDirectory() as tmp:
