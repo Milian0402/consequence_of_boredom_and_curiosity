@@ -1893,6 +1893,10 @@ int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
         return cob_sme_resident_b(m, n, k, a, lda, b, ldb, c, ldc);
     if (m >= 17 && n < 64)
         return cob_sme_narrow(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
+    /* The direct transpose holds 768 depth elements. On uneven wide
+       panels the second pass over C costs more than packing B once. */
+    if (m >= 256 && n > 512 && n <= 2304 && n % 64 && k > 768 && k <= 1152 && k <= max_depth)
+        return cob_sme_resident_b(m, n, k, a, lda, b, ldb, c, ldc);
     /* Avoid repeated strided reads of B once the panel outgrows L2
        or its row stride maps the same columns to too few cache sets. */
     if (m >= 17 && (n < 256 ||

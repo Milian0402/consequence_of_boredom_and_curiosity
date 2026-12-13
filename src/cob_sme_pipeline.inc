@@ -501,7 +501,6 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_resident(size_t m, si
                                                                     size_t kc)
 {
     if (svcntsw() != 16) return 0;
-    _Alignas(64) float scratch[16 * 64];
     const size_t initial = k <= 768 ? 16 : 0;
     float *bp = ap + 32 * kc;
     for (size_t r = 0; r <= initial; r += 16)
@@ -526,10 +525,11 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_resident(size_t m, si
         float *left = ap + (i % 32) * kc;
         float *next = ap + (16 - i % 32) * kc;
         const size_t height = min_size(16, m - i);
-        if (height < 16) pack_A_block(a, lda, i, height, 0, k, kc, left, scratch);
+        if (height < 16) cob_sme_pack_short_a((int)height, (int)k, a + i * lda, (int)lda, left);
         /* Walk a large B panel in opposite directions on alternate
-           row tiles. The first columns needed are still hot in cache. */
-        const bool backwards = !initial && i % 32 != 0;
+           row tiles. Keep partial tiles last so the two full tiles that
+           prepare A never displace a narrow output kernel. */
+        const bool backwards = !initial && n % 64 == 0 && i % 32 != 0;
         for (size_t offset = 0; offset < n; offset += 64) {
             const size_t j = backwards ? (n - 1) / 64 * 64 - offset : offset;
             const size_t width = min_size(64, n - j);
@@ -551,9 +551,12 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_resident(size_t m, si
 static int cob_sme_resident_b(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
                               float *c, int ldc)
 {
-    const size_t kc = ((size_t)k + 63) / 64 * 64;
-    /* Shorter reductions fit four times as many columns into the same cache. */
-    const size_t nc = min_size(((size_t)n + 63) / 64 * 64, k <= 192 ? 2048 : 512);
+    const size_t kc = ((size_t)k + 15) / 16 * 16;
+    /* Round each stripe up to whole tiles. For an uneven product,
+       balance the widths instead of leaving a thin final stripe. */
+    const size_t limit = k <= 192 ? 2048 : 512;
+    const size_t stripes = ((size_t)n + limit - 1) / limit;
+    const size_t nc = ((size_t)n + 64 * stripes - 1) / (64 * stripes) * 64;
     float *workspace = aligned_alloc(128, (32 + nc) * kc * sizeof(float));
     if (!workspace) return 0;
     int ok = 1;
