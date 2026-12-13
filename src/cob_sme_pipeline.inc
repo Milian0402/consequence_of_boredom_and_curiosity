@@ -384,7 +384,7 @@ cob_sme_advance_a(const float *ap, const float *bp, size_t depth, const float *a
     const size_t start = second ? bulk / 2 : 0;
     for (size_t d = 0; d < bulk; d += 32) {
         size_t off = start + d / 2;
-        if (depth > 512 && off + 64 < depth)
+        if (depth > 192 && off + 64 < depth)
             for (size_t r = 0; r < 16; ++r)
                 __asm__ volatile("prfm pldl2keep, [%0]" ::"r"(a + r * lda + off + 64));
         cob_sme_transpose(next + off * 16, a + off, lda, svptrue_b32());
@@ -402,7 +402,7 @@ cob_sme_advance_a(const float *ap, const float *bp, size_t depth, const float *a
 
 /* Work from right to left so the last tile is full width. As it
    consumes each group of 16 depth values, overwrite just that group
-   with the next 16 rows of A. Only one 64 KiB panel is needed. */
+   with the next 16 rows of A. Only one 48 KiB panel is needed. */
 __attribute__((always_inline)) static inline void
 cob_sme_direct_next(size_t k, float *ap, const float *b, int ldb, const float *a,
                     int lda) __arm_streaming __arm_inout("za")
@@ -481,11 +481,11 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_resident(size_t m, si
         for (size_t j = 0; j < n; j += 64) {
             const size_t width = min_size(64, n - j);
             if (width == 64) {
-                cob_wide_first((int)k, ap, b + j, (int)ldb, svptrue_c32(), bp + j * kc);
+                cob_wide_first((int)k, ap, b + j, (int)ldb, svptrue_c32(), bp + j * kc, true);
                 store_za(c + j, ldc);
             } else {
                 cob_wide_first((int)k, ap, b + j, (int)ldb, svwhilelt_c32_u64(0, width, 4),
-                               bp + j * kc);
+                               bp + j * kc, false);
                 cob_sme_write_short_c(16, (int)width, c + j, (int)ldc, 1);
             }
         }
@@ -523,7 +523,8 @@ static int cob_sme_resident_b(int m, int n, int k, const float *a, int lda, cons
                               float *c, int ldc)
 {
     const size_t kc = ((size_t)k + 63) / 64 * 64;
-    const size_t nc = min_size(((size_t)n + 63) / 64 * 64, 512);
+    /* Shorter reductions fit four times as many columns into the same cache. */
+    const size_t nc = min_size(((size_t)n + 63) / 64 * 64, k <= 192 ? 2048 : 512);
     float *workspace = aligned_alloc(128, (32 + nc) * kc * sizeof(float));
     if (!workspace) return 0;
     int ok = 1;

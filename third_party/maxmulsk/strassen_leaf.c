@@ -1774,7 +1774,7 @@ int cob_sgemm_sme_tiny(int m, int n, int k, const float *a, int lda, const float
    copy in the cache lets every subsequent A panel use the existing SME kernel. */
 __attribute__((always_inline)) static inline void
 cob_wide_first(int k, const float *ap, const float *b, int ldb, svcount_t cols,
-               float *bp) __arm_streaming __arm_inout("za")
+               float *bp, bool full) __arm_streaming __arm_inout("za")
 {
     const svbool_t pg = svptrue_b32();
     const svcount_t all = svptrue_c32();
@@ -1790,6 +1790,14 @@ cob_wide_first(int k, const float *ap, const float *b, int ldb, svcount_t cols,
         svmopa_za32_f32_m(3, pg, pg, lhs, svget4_f32(rhs, 3));                         \
     } while (0)
     for (; p + 4 <= k; p += 4) {
+        /* Cover the latency of strided reads while packing a full tile.
+           Keep both hints within an actual row, even with guarded strides. */
+        if (full && k > 192 && p + 19 < k) {
+            for (int x = 0; x < 4; ++x) {
+                const float *row = b + (size_t)(p + 16 + x) * ldb;
+                __asm__ volatile("prfm pldl2keep, [%0]\n\tprfm pldl2keep, [%0, #128]" ::"r"(row));
+            }
+        }
         svfloat32x4_t av = svld1_f32_x4(all, ap + (size_t)p * 16);
         COB_WIDE_STEP(svget4_f32(av, 0), p);
         COB_WIDE_STEP(svget4_f32(av, 1), p + 1);
@@ -1842,9 +1850,9 @@ cob_wide_run(int m, int n, int k, const float *a, int lda, const float *b, int l
     for (int j = 0; j < n; j += 64) {
         const int width = n - j < 64 ? n - j : 64;
         if (width == 64)
-            cob_wide_first(k, ap, b + j, ldb, svptrue_c32(), bp);
+            cob_wide_first(k, ap, b + j, ldb, svptrue_c32(), bp, true);
         else
-            cob_wide_first(k, ap, b + j, ldb, svwhilelt_c32_u64(0, (unsigned)width, 4), bp);
+            cob_wide_first(k, ap, b + j, ldb, svwhilelt_c32_u64(0, (unsigned)width, 4), bp, false);
         if (width == 64) store_za(c + j, ldc);
         else cob_sme_write_short_c(16, width, c + j, ldc, 1);
         for (int i = 16; i < m; i += 16) {
@@ -1883,6 +1891,11 @@ int cob_sgemm_sme_medium_wide(int m, int n, int k, const float *a, int lda,
 int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc, int max_depth)
 {
+    /* On a wide, shallow product, packing a wider stripe once avoids
+       both strided cache conflicts and repeated transposes of A. */
+    if (m >= 64 && k >= 16 && k <= 192 &&
+        (n >= 3072 || (m >= 256 && n >= 1536 && (size_t)n*k >= 128*1024)))
+        return cob_sme_resident_b(m, n, k, a, lda, b, ldb, c, ldc);
     if (m >= 17 && n < 64)
         return cob_sme_narrow(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
     /* Avoid repeated strided reads of B once the panel outgrows L2
