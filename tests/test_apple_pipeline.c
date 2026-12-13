@@ -103,6 +103,10 @@ int main(void)
         return EXIT_SUCCESS;
     }
     const int cases[][3] = {
+        {1, 63, 3},        {1, 64, 15},        {1, 65, 256},      {1, 127, 257},
+        {1, 129, 511},     {1, 191, 512},      {1, 192, 513},     {1, 193, 5},
+        {1, 255, 39},      {1, 256, 511},      {1, 257, 1024},    {1, 355, 4101},
+        {1, 479, 257},     {5, 65, 2059},      {7, 4095, 1025},   {16, 1047, 4097},
         {1, 2, 1},         {1, 15, 3},         {1, 17, 4},        {2, 2, 7},
         {3, 127, 7},       {4, 257, 4},        {4, 33, 127},      {5, 2, 128},
         {5, 17, 77},       {6, 4096, 128},     {7, 15, 257},      {8, 31, 9},
@@ -138,11 +142,15 @@ int main(void)
        increments. Cross both boundaries of the wider workspace. */
     if (!check(17, 128, 4096, 1, PARALLEL) || !check(513, 515, 1025, 1, PARALLEL))
         return EXIT_FAILURE;
+    /* Coherence checks also cover a single dot and long, thin products. */
+    if (!check(1, 1, 65536, 1, PARALLEL) || !check(1, 128, 65536, 1, PARALLEL) ||
+        !check(512, 32, 32768, 1, PARALLEL))
+        return EXIT_FAILURE;
     /* Exercise the fused leaf directly as well as the public selection.
        Odd-sized quadrants, separate strides and more than one K and N block. */
     if (!check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 8);
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 11);
     return EXIT_SUCCESS;
 }

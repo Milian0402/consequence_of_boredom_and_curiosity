@@ -4239,37 +4239,38 @@ extern int cob_sgemm_sme_one_column(int m, int k, const float* a, int lda,
 enum cob_dot_pattern { COB_DOTS_MIXED, COB_DOTS_COHERENT, COB_DOTS_PARALLEL };
 
 static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a, int lda,
-    const float* b, int ldb, int lines)
+    const float* b, int ldb, int lines, int depths)
 {
-    enum { depths = 64 };
-    if (m < lines || n < lines || k < depths) return COB_DOTS_MIXED;
-    double rhs[depths][16], norm_b[16] = {0};
+    if (m < 1 || n < 1 || k < depths) return COB_DOTS_MIXED;
+    const int rows = cob_min_i32(m, lines), cols = cob_min_i32(n, lines);
+    const int required = cob_min_i32(4, rows * cols);
+    double rhs[64][16], norm_b[16] = {0};
     for (int t = 0; t < depths; ++t) {
         const int p = (int)((size_t)(2*t+1)*k/(2*depths));
-        for (int j = 0; j < lines; ++j) {
-            const int col = (int)((size_t)(2*j+1)*n/(2*lines));
+        for (int j = 0; j < cols; ++j) {
+            const int col = (int)((size_t)(2*j+1)*n/(2*cols));
             const double y = b[(size_t)p*ldb+col];
             rhs[t][j] = y;
             norm_b[j] += y*y;
         }
     }
     int hits = 0, parallel = 0;
-    for (int i = 0; i < lines; ++i) {
-        const int row = (int)((size_t)(2*i+1)*m/(2*lines));
+    for (int i = 0; i < rows; ++i) {
+        const int row = (int)((size_t)(2*i+1)*m/(2*rows));
         const float* lhs = a+(size_t)row*lda;
         double dot[16] = {0}, norm_a = 0.;
         for (int t = 0; t < depths; ++t) {
             const double x = lhs[(size_t)(2*t+1)*k/(2*depths)];
             norm_a += x*x;
-            for (int j = 0; j < lines; ++j) dot[j] += x*rhs[t][j];
+            for (int j = 0; j < cols; ++j) dot[j] += x*rhs[t][j];
         }
-        for (int j = 0; j < lines; ++j) {
+        for (int j = 0; j < cols; ++j) {
             const double sq = dot[j]*dot[j], norms = norm_a*norm_b[j];
             if (sq > 0.25*norms) ++hits;
-            if (sq > 0.95*norms && ++parallel == 4) return COB_DOTS_PARALLEL;
+            if (sq > 0.95*norms && ++parallel == required) return COB_DOTS_PARALLEL;
         }
     }
-    return hits >= 4 ? COB_DOTS_COHERENT : COB_DOTS_MIXED;
+    return hits >= required ? COB_DOTS_COHERENT : COB_DOTS_MIXED;
 }
 #endif
 
@@ -4287,21 +4288,28 @@ extern int cob_sgemm_sme_wide(int m, int n, int k, const float* a, int lda,
 static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda,
     const float *b, int ldb, float *c, int ldc)
 {
-    const enum cob_dot_pattern pattern = (k < 1536 || m < 16)
-        ? cob_sample_dots(m, n, k, a, lda, b, ldb, 4)
-        : cob_sample_dots(m, n, k, a, lda, b, ldb, 16);
+    enum cob_dot_pattern pattern;
+    if (k < 1536)
+        pattern = cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 16);
+    else if (m < 16 || n < 64)
+        pattern = cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 64);
+    else
+        pattern = cob_sample_dots(m, n, k, a, lda, b, ldb, 16, 64);
     if (pattern == COB_DOTS_MIXED) return 0;
     if (pattern == COB_DOTS_PARALLEL) {
         int f64 = 0;
         size_t size = sizeof(f64);
         if (!sysctlbyname("hw.optional.arm.FEAT_SME_F64F64", &f64, &size, NULL, 0) && f64 &&
             cob_sgemm_sme_wide(m, n, k, a, lda, b, ldb, c, ldc)) return 1;
-    } else if (k < 6144) {
+    } else if (k < 6144 && m > 7) {
+        if (k <= 1024) return 0;
         return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc, 1024);
     }
 
     const int mc = cob_min_i32(m, 512), nc = cob_min_i32(n, 1024);
-    const int kc = pattern == COB_DOTS_PARALLEL ? 8 : (k >= 24576 ? 256 : 512);
+    /* The one-column kernel already spreads its additions across 64 lanes. */
+    const int kc = pattern == COB_DOTS_PARALLEL ? 8 :
+        (n == 1 ? 2048 : (k >= 24576 ? 256 : 512));
     double *sum = cob_aligned_alloc(128, (size_t)mc * nc * sizeof(*sum));
     if (!sum) return 0;
     for (size_t i = 0; i < (size_t)m; i += mc) {
@@ -4312,8 +4320,16 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
             memset(sum, 0, (size_t)rows * cols * sizeof(*sum));
             for (size_t p = 0; p < (size_t)k; p += kc) {
                 const int depth = cob_min_i32(kc, k - (int)p);
-                if (!cob_sgemm_sme_classical(rows, cols, depth, a + i*lda + p, lda,
-                                             b + p*ldb + j, ldb, out, ldc, 1024)) {
+                const float *left = a + i*lda + p, *right = b + p*ldb + j;
+                int done = 0;
+#if defined(COB_USE_SKINNY_GEMM) && defined(COB_USE_SME_FEW_ROWS)
+                if (cols == 1)
+                    done = cob_sgemm_sme_one_column(rows, depth, left, lda, right, ldb, out, ldc);
+                else if (rows <= COB_SKINNY_GEMM_MAX_ROWS)
+                    done = cob_sgemm_sme_few_rows(rows, cols, depth, left, lda, right, ldb, out, ldc);
+#endif
+                if (!done && !cob_sgemm_sme_classical(rows, cols, depth, left, lda,
+                                                       right, ldb, out, ldc, 1024)) {
                     free(sum);
                     return 0;
                 }
@@ -4416,7 +4432,7 @@ void cob_sgemm_rowmajor_base(
     if (cob_n2_try_sgemm(m, n, k, a, lda, b, ldb, c, ldc)) return;
 #endif
 #if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME) && defined(COB_USE_APPLE_AMX)
-    if (k >= 512 && m >= 8 && n >= 64 && a && b && c &&
+    if (k >= 512 && m >= 1 && n >= 1 && a && b && c &&
         lda >= k && ldb >= n && ldc >= n && cob_apple_sme2p1_available() &&
         !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, a, (size_t)(m-1)*lda+k) &&
         !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, b, (size_t)(k-1)*ldb+n) &&

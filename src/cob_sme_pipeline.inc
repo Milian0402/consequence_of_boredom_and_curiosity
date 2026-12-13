@@ -86,7 +86,7 @@ cob_sme_finish_tile(float *c, size_t ldc, size_t rows, size_t cols, bool first,
         if (!first) add_c_into_za(c, ldc);
         store_za(c, ldc);
     } else if (first) {
-        cob_sme_transfer_short_c((int)rows, (int)cols, c, (int)ldc, 1);
+        cob_sme_write_short_c((int)rows, (int)cols, c, (int)ldc, 1);
     } else {
         store_za_tile(scratch);
         for (size_t i = 0; i < rows; ++i) {
@@ -272,6 +272,9 @@ cob_sme_narrow_tile(const float *a, size_t lda, const float *b, size_t ldb, floa
     svzero_za();
     size_t p = 0;
     for (; p + 16 <= depth; p += 16) {
+        if (pair && depth >= 768 && p + 64 < depth)
+            for (size_t r = 0; r < height; ++r)
+                __asm__ volatile("prfm pldl2keep, [%0]" ::"r"(a + r * lda + p + 64));
         if (height == 16)
             cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, 16, width, 16, pair);
         else
@@ -300,10 +303,10 @@ cob_sme_narrow_tile(const float *a, size_t lda, const float *b, size_t ldb, floa
 __arm_locally_streaming __arm_new("za") static int cob_sme_narrow(size_t m, size_t n, size_t k,
                                                                   const float *a, size_t lda,
                                                                   const float *b, size_t ldb,
-                                                                  float *c, size_t ldc)
+                                                                  float *c, size_t ldc, size_t max_depth)
 {
     if (svcntsw() != 16 || n > 32) return 0;
-    const size_t kc = n <= 16 ? 2048 : 1024;
+    const size_t kc = min_size(n <= 16 ? 2048 : 1024, max_depth);
     for (size_t t = 0; t < k; t += kc) {
         size_t depth = min_size(kc, k - t);
         for (size_t i = 0; i < m; i += 16) {
@@ -389,7 +392,7 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_direct_rows(size_t m,
             if (width == 64 && height == 16)
                 store_za(out, ldc);
             else
-                cob_sme_transfer_short_c((int)height, (int)width, out, ldc, 1);
+                cob_sme_write_short_c((int)height, (int)width, out, ldc, 1);
         }
         float *tmp = ap;
         ap = next;
@@ -425,7 +428,7 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_resident(size_t m, si
             } else {
                 cob_wide_first((int)k, ap, b + j, (int)ldb, svwhilelt_c32_u64(0, width, 4),
                                bp + j * kc);
-                cob_sme_transfer_short_c(16, (int)width, c + j, (int)ldc, 1);
+                cob_sme_write_short_c(16, (int)width, c + j, (int)ldc, 1);
             }
         }
     }
@@ -445,7 +448,7 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_resident(size_t m, si
             if (height == 16 && width == 64)
                 store_za(out, ldc);
             else
-                cob_sme_transfer_short_c((int)height, (int)width, out, (int)ldc, 1);
+                cob_sme_write_short_c((int)height, (int)width, out, (int)ldc, 1);
         }
     }
     return 1;
