@@ -1,0 +1,7 @@
+# Apple single-thread FP32 comparison
+
+Use the default standalone public function. Warm, untransposed, compact row-major A × B, binary32 inputs and output, one caller, no outside packing or retained operands. Include all per-call setup and output. Use the same signed uniform inputs in [−0.5, 0.5) on each layout. Check every answer before timing against FP64 with a maximum absolute error of 0.002, including guards. Report failed checks. Keep strided correctness, positive-input stress, and cold calls separate.
+
+The development panel is the 35 [MaxMulSK benchmark shapes](https://github.com/UlasSertan/MaxMulSK/tree/7473af234eeaa79061bcc693acca77ad8a4e9c75#results), dimensions ordered M N K. Use a separate geometry panel of 35 new sizes from similar families plus 20 odd cases. Freeze the implementation before running those confirmation lists. Use at least two fresh seeds, opposing sweep directions and balanced timing positions. No per-case choice of a candidate.
+
+Compare against the previous release a13b6bb, and separately against independent single-thread implementations including MaxMulSK v5.1, MpGEMM and Apple Accelerate. Score by the geometric mean across shapes of the smallest peer/candidate median paired time ratio on each. Include fixed-rival results, wins, per-seed figures, worst cases, and ratio of total median times. Measure every valid case, separate failures, and report near-ties as such. This is a sustained test on one machine.
