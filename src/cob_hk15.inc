@@ -111,7 +111,7 @@ static enum cob_hk15_policy cob_hk15_policy_for(int m, int n, int k,
     if (left != COB_HK15_REGULAR || right != COB_HK15_REGULAR)
         return left > right ? left : right;
     if (!cob_hk15_supported_depth(m,n,k,a,lda,b,ldb,max_a,max_b,columns) ||
-        cob_sample_dots(m,n,k,a,lda,b,ldb,16,64) != COB_DOTS_MIXED) return COB_HK15_CLASSICAL;
+        cob_sample_dots(m,n,k,a,lda,b,ldb,16,64,0) != COB_DOTS_MIXED) return COB_HK15_CLASSICAL;
     return COB_HK15_REGULAR;
 }
 

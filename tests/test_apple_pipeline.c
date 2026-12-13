@@ -12,7 +12,7 @@
 extern int cob_sgemm_sme_fused_tiles(int, int, int, const float *, int, const float *, int, float *,
                                      int);
 
-enum fixture { MIXED, POSITIVE, PARALLEL, FUSED };
+enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC };
 
 enum { rows = 17, cols = 19, guard = 29 };
 
@@ -46,11 +46,14 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
     double ref[rows][cols] = {{0}};
     for (int i = 0; i < m; ++i)
         for (int p = 0; p < k; ++p)
-            a[(size_t)i * lda + p] =
-                kind == PARALLEL ? 0.75f : value(i % rows, p, kind == POSITIVE);
+            a[(size_t)i * lda + p] = kind == PERIODIC
+                                         ? (p % 4 == 1 ? 0.0f : (p % 2 ? -0.75f : 0.75f))
+                                     : kind == PARALLEL ? 0.75f
+                                                        : value(i % rows, p, kind == POSITIVE);
     for (int p = 0; p < k; ++p)
         for (int j = 0; j < n; ++j)
-            b[(size_t)p * ldb + j] = kind == PARALLEL
+            b[(size_t)p * ldb + j] = kind == PERIODIC ? (p % 2 ? -10923.0f : 10923.0f) / 16384.0f
+                                     : kind == PARALLEL
                                          ? 10923.0f / 16384.0f
                                          : value(j % cols, k - 1 - p, kind == POSITIVE);
     memcpy(a0, a, na * sizeof(*a));
@@ -76,7 +79,8 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
             for (int j = 0; j < n && ok; ++j) {
                 float actual = c[(size_t)i * ldc + j];
                 double expected = ref[i % rows][j % cols];
-                if (actual != (float)expected) {
+                if (kind == PERIODIC ? !(fabs(actual - expected) <= .002)
+                                     : actual != (float)expected) {
                     fprintf(stderr, "at (%d,%d) got %g, expected %g\n", i, j, actual, expected);
                     ok = 0;
                 }
@@ -103,6 +107,9 @@ int main(void)
         return EXIT_SUCCESS;
     }
     const int cases[][3] = {
+        {1, 1, 64},        {2, 1, 69},         {4, 1, 79},        {7, 1, 127},
+        {8, 1, 129},       {12, 1, 301},       {15, 1, 1537},     {16, 1, 513},
+        {31, 1, 63},       {32, 1, 255},       {256, 1, 129},     {255, 1, 4099},
         {513, 3072, 128},  {577, 3363, 137},   {623, 3451, 579},  {840, 3486, 1053},
         {41, 33, 2047},    {48, 47, 2048},     {64, 48, 2049},    {79, 49, 1031},
         {89, 63, 512},     {47, 64, 3073},     {34, 65, 1026},    {76, 80, 2049},
@@ -151,11 +158,16 @@ int main(void)
     if (!check(1, 1, 65536, 1, PARALLEL) || !check(1, 128, 65536, 1, PARALLEL) ||
         !check(512, 32, 32768, 1, PARALLEL))
         return EXIT_FAILURE;
+    /* Every fourth term vanishes. Paired sign changes keep the other
+       products positive and expose excessive rounding in long panels. */
+    if (!check(65, 253, 3752, 1, PERIODIC) || !check(256, 512, 5551, 0, PERIODIC) ||
+        !check(32, 127, 2112, 0, PERIODIC))
+        return EXIT_FAILURE;
     /* Exercise the fused leaf directly as well as the public selection.
        Odd-sized quadrants, separate strides and more than one K and N block. */
     if (!check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 11);
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 14);
     return EXIT_SUCCESS;
 }

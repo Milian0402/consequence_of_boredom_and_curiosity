@@ -986,12 +986,20 @@ int cob_sgemm_sme_few_rows(int m, int n, int k, const float* a, int lda,
     return 1;
 }
 
+__attribute__((always_inline)) static inline svfloat32_t
+cob_sme_add4(svfloat32x4_t group) __arm_streaming
+{
+    const svbool_t all = svptrue_b32();
+    svfloat32_t lo = svadd_f32_x(all, svget4_f32(group, 0), svget4_f32(group, 1));
+    svfloat32_t hi = svadd_f32_x(all, svget4_f32(group, 2), svget4_f32(group, 3));
+    return svadd_f32_x(all, lo, hi);
+}
+
 /* Multiply a row-major A by one column of B. Each row owns a group of 64
    partial sums in ZA. All lanes contribute to the final dot product. */
-__attribute__((always_inline))
-static inline void cob_sme_dot_tile(int rows, int k, const float* a, int lda,
-    const float* b, float* c, int ldc, int first)
-    __arm_streaming __arm_inout("za")
+__attribute__((always_inline)) static inline void
+cob_sme_dot_tile(int rows, int k, const float *a, int lda, const float *b, float *c, int ldc,
+                 int first) __arm_streaming __arm_inout("za")
 {
     const svcount_t full = svptrue_c32();
     svzero_za();
@@ -1012,13 +1020,44 @@ static inline void cob_sme_dot_tile(int rows, int k, const float* a, int lda,
         }
     }
 
+    if (rows >= 5 && ldc == 1) {
+        /* ZA tile t contains rows t,t+4,t+8,t+12 in each 16-lane
+           group. Read four consecutive columns at a time and fold
+           them into four row vectors, reusing that same tile. */
+#define COB_FOLD_COLUMNS(t)                                                                        \
+    do {                                                                                           \
+        svfloat32x4_t a = svread_ver_za32_f32_vg4(t, 0);                                           \
+        svfloat32x4_t b = svread_ver_za32_f32_vg4(t, 4);                                           \
+        svfloat32x4_t c = svread_ver_za32_f32_vg4(t, 8);                                           \
+        svfloat32x4_t d = svread_ver_za32_f32_vg4(t, 12);                                          \
+        svwrite_za32_f32_vg1x4(t, a);                                                              \
+        svadd_za32_f32_vg1x4(t, b);                                                                \
+        svadd_za32_f32_vg1x4(t, c);                                                                \
+        svadd_za32_f32_vg1x4(t, d);                                                                \
+    } while (0)
+        COB_FOLD_COLUMNS(0);
+        COB_FOLD_COLUMNS(1);
+        COB_FOLD_COLUMNS(2);
+        COB_FOLD_COLUMNS(3);
+#undef COB_FOLD_COLUMNS
+        const svbool_t mask = svwhilelt_b32_s32(0, rows);
+        const svfloat32_t v0 = cob_sme_add4(svread_za32_f32_vg1x4(0));
+        const svfloat32_t v1 = cob_sme_add4(svread_za32_f32_vg1x4(1));
+        const svfloat32_t v2 = cob_sme_add4(svread_za32_f32_vg1x4(2));
+        const svfloat32_t v3 = cob_sme_add4(svread_za32_f32_vg1x4(3));
+        /* Interleave the four tiles to restore row order. */
+        svfloat32_t out = cob_sme_add4(svzip_f32_x4(svcreate4_f32(v0, v1, v2, v3)));
+        if (!first) out = svadd_f32_x(mask, out, svld1_f32(mask, c));
+        svst1_f32(mask, c, out);
+        return;
+    }
     const svbool_t lanes = svptrue_b32();
     for (int i = 0; i < rows; ++i) {
         const svfloat32x4_t result = svread_za32_f32_vg1x4(i);
         const svfloat32_t s01 = svadd_f32_x(lanes, svget4_f32(result, 0), svget4_f32(result, 1));
         const svfloat32_t s23 = svadd_f32_x(lanes, svget4_f32(result, 2), svget4_f32(result, 3));
         const float sum = svaddv_f32(lanes, svadd_f32_x(lanes, s01, s23));
-        float* output = c + (size_t)i * ldc;
+        float *output = c + (size_t)i * ldc;
         *output = first ? sum : *output + sum;
     }
 }
@@ -1030,7 +1069,7 @@ int cob_sgemm_sme_one_column(int m, int k, const float* a, int lda,
     if (svcntsw() != 16) {
         return 0;
     }
-    enum { panel = 2048, row_tile = 8 };
+    enum { panel = 2048, row_tile = 16 };
     _Alignas(64) float packed[panel];
     for (int p = 0; p < k;) {
         int count = k - p;
