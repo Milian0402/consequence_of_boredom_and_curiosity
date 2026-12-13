@@ -975,7 +975,7 @@ COB_SME_INLINE void cob_sme_transposed_short_rows(int m, int n, int k, const flo
 }
 
 __arm_new("za") __arm_locally_streaming
-int cob_sgemm_sme_few_rows(int m, int n, int k, const float* a, int lda,
+static int cob_sme_few_wide(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc)
 {
     if (svcntsw() != 16 || m < 1 || m > 16) {
@@ -1516,7 +1516,7 @@ cob_small_entry(int m,int n,int k,const float *a,int lda,const float *b,int ldb,
     return 1;
 }
 
-/* Keep three horizontal output tiles in ZA0..2. ZA3 transposes one
+/* Keep up to three horizontal output tiles in ZA0..2. ZA3 transposes one
    16x16 input panel, and four adjacent A columns leave ZA together. */
 COB_SME_INLINE void
 cob_edge_a(int rows, int depth, const float *a, int lda)
@@ -1534,12 +1534,15 @@ cob_edge_a(int rows, int depth, const float *a, int lda)
     for (; i < rows; ++i) svld1_hor_za32(3,i,depth_mask,a+(size_t)i*lda);
 }
 
-COB_SME_INLINE void
-cob_edge_dot(int bands, int full_pair, svbool_t last, svfloat32_t left, const float *right)
-    __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_edge_dot(int bands, int full_pair, svbool_t last, svfloat32_t left,
+                                 const float *right) __arm_streaming __arm_inout("za")
 {
-    const svbool_t all=svptrue_b32();
-    svfloat32_t r0,r1;
+    const svbool_t all = svptrue_b32();
+    if (bands == 1) {
+        svmopa_za32_f32_m(0, all, last, left, svld1_f32(last, right));
+        return;
+    }
+    svfloat32_t r0, r1;
     if (full_pair) {
         svfloat32x2_t pair=svld1_f32_x2(svptrue_c32(),right);
         r0=svget2_f32(pair,0); r1=svget2_f32(pair,1);
@@ -1576,43 +1579,55 @@ cob_edge_panel(int bands, int rows, int n, int k, const float *a, int lda,
             cob_edge_dot(bands,full_pair,last,x,b+(size_t)(p+j)*ldb);
         }
     }
-    for(int i=0;i<rows;++i) {
-        float *r=c+(size_t)i*ldc;
-        svst1_hor_za32(0,i,all,r);
-        svst1_hor_za32(1,i,full_pair?all:last,r+16);
-        if (bands==3) svst1_hor_za32(2,i,last,r+32);
+    for (int i = 0; i < rows; ++i) {
+        float *r = c + (size_t)i * ldc;
+        svst1_hor_za32(0, i, bands == 1 ? last : all, r);
+        if (bands > 1) svst1_hor_za32(1, i, full_pair ? all : last, r + 16);
+        if (bands == 3) svst1_hor_za32(2, i, last, r + 32);
     }
 }
 
-COB_SME_INLINE void
-cob_edge_shape(int bands,int m,int n,int k,const float *a,int lda,
-               const float *b,int ldb,float *c,int ldc)
-    __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_edge_shape(int bands, int m, int n, int k, const float *a, int lda,
+                                   const float *b, int ldb, float *c,
+                                   int ldc) __arm_streaming __arm_inout("za")
 {
-    for (int i=0;i<32;i+=16)
-        cob_edge_panel(bands,16,n,k,a+(size_t)i*lda,lda,b,ldb,c+(size_t)i*ldc,ldc);
-    cob_edge_panel(bands,m-32,n,k,a+32*(size_t)lda,lda,b,ldb,c+32*(size_t)ldc,ldc);
+    int i = 0;
+    for (; i + 16 <= m; i += 16)
+        cob_edge_panel(bands, 16, n, k, a + (size_t)i * lda, lda, b, ldb, c + (size_t)i * ldc, ldc);
+    if (i < m)
+        cob_edge_panel(bands, m - i, n, k, a + (size_t)i * lda, lda, b, ldb, c + (size_t)i * ldc,
+                       ldc);
 }
 
-__arm_new("za") __arm_locally_streaming static int
-cob_edge_entry(int m,int n,int k,const float *a,int lda,const float *b,int ldb,float *c,int ldc)
+__arm_new("za") __arm_locally_streaming static int cob_edge_entry(int m, int n, int k,
+                                                                  const float *a, int lda,
+                                                                  const float *b, int ldb, float *c,
+                                                                  int ldc)
 {
-    if (svcntsw()!=16) return 0;
-    if (n<=32) cob_edge_shape(2,m,n,k,a,lda,b,ldb,c,ldc);
-    else cob_edge_shape(3,m,n,k,a,lda,b,ldb,c,ldc);
+    if (svcntsw() != 16) return 0;
+    if (n <= 16)
+        cob_edge_shape(1, m, n, k, a, lda, b, ldb, c, ldc);
+    else if (n <= 32)
+        cob_edge_shape(2, m, n, k, a, lda, b, ldb, c, ldc);
+    else
+        cob_edge_shape(3, m, n, k, a, lda, b, ldb, c, ldc);
     return 1;
 }
 
 int cob_sgemm_sme_tiny(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
                        float *c, int ldc)
 {
+    /* One tile can double as the transpose if at most three output
+       tiles are active. This avoids a temporary panel for short dots. */
+    if (m <= 48 && k <= 48 && (n <= 16 || (m <= 16 && n <= 48 && (m >= 5 || n <= 32))))
+        return cob_edge_entry(m, n, k, a, lda, b, ldb, c, ldc);
     /* Use the same packed A for full 16x64 tiles and the final vertical
        strip. A narrow, naturally aligned input needs no partial tiles. */
     if (((m | n | k) & 15) == 0 && (n % 64 == 16 || (n == 32 && m >= 48) || (k <= 32 && n >= 64)))
         return cob_rect_entry(m, n, k, a, lda, b, ldb, c, ldc);
-    if (m >= 33 && m < 48 && n >= 17 && n <= 48 && k <= 48)
+    if (m >= 33 && m < 48 && n >= 17 && n <= 48 && k >= 16 && k <= 48)
         return cob_edge_entry(m, n, k, a, lda, b, ldb, c, ldc);
-    if (m > 16 && m <= 32 && n > 16 && n <= 32 && k <= 48)
+    if (m > 16 && m <= 32 && n > 16 && n <= 32 && k >= 16 && k <= 48)
         return cob_small_entry(m, n, k, a, lda, b, ldb, c, ldc);
     return 0;
 }
@@ -1734,6 +1749,16 @@ int cob_sgemm_sme_medium_wide(int m, int n, int k, const float *a, int lda,
 
 #include "../../src/cob_sme_pipeline.inc"
 #include "../../src/cob_sme_wide.inc"
+
+int cob_sgemm_sme_few_rows(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
+                           float *c, int ldc)
+{
+    /* A single panel of B never reuses a stored transpose. For two
+       to four rows the vector path still wins on short, wide dots. */
+    if (m >= 2 && m <= 16 && n >= 2 && n <= 64 && k >= 1 && (m >= 5 || n <= 32 || k >= 128))
+        return cob_sme_narrow(m, n, k, a, lda, b, ldb, c, ldc, 512);
+    return cob_sme_few_wide(m, n, k, a, lda, b, ldb, c, ldc);
+}
 
 int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc, int max_depth)
