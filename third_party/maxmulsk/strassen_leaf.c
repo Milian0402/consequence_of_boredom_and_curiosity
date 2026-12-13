@@ -1486,21 +1486,17 @@ __arm_new("za") __arm_locally_streaming static int cob_edge_entry(int m, int n, 
     return 1;
 }
 
+#include "../../src/cob_sme_plan.h"
+
 int cob_sgemm_sme_tiny(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
                        float *c, int ldc)
 {
-    /* One tile can double as the transpose if at most three output
-       tiles are active. This avoids a temporary panel for short dots. */
-    if (m <= 48 && k <= 48 && (n <= 16 || (m <= 16 && n <= 48 && (m >= 5 || n <= 32))))
-        return cob_edge_entry(m, n, k, a, lda, b, ldb, c, ldc);
-    /* Use the same packed A for full 16x64 tiles and the final vertical
-       strip. A narrow, naturally aligned input needs no partial tiles. */
-    if (((m | n | k) & 15) == 0 && (n % 64 == 16 || (n == 32 && m >= 48) || (k <= 32 && n >= 64)))
-        return cob_rect_entry(m, n, k, a, lda, b, ldb, c, ldc);
-    if (m >= 33 && m < 48 && n >= 17 && n <= 48 && k >= 16 && k <= 48)
-        return cob_edge_entry(m, n, k, a, lda, b, ldb, c, ldc);
-    if (m > 16 && m <= 32 && n > 16 && n <= 32 && k >= 16 && k <= 48)
-        return cob_small_entry(m, n, k, a, lda, b, ldb, c, ldc);
+    switch (cob_sme_compact_plan(m, n, k)) {
+    case COB_COMPACT_EDGE: return cob_edge_entry(m, n, k, a, lda, b, ldb, c, ldc);
+    case COB_COMPACT_RECT: return cob_rect_entry(m, n, k, a, lda, b, ldb, c, ldc);
+    case COB_COMPACT_SMALL: return cob_small_entry(m, n, k, a, lda, b, ldb, c, ldc);
+    case COB_COMPACT_NONE: return 0;
+    }
     return 0;
 }
 
@@ -1636,39 +1632,19 @@ int cob_sgemm_sme_few_rows(int m, int n, int k, const float *a, int lda, const f
 int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc, int max_depth)
 {
-    /* On a wide, shallow product, packing a wider stripe once avoids
-       both strided cache conflicts and repeated transposes of A. */
-    if (m >= 64 && k >= 16 && k <= 192 &&
-        (n >= 3072 || (m >= 256 && n >= 1536 && (size_t)n*k >= 128*1024)))
+    switch (cob_sme_classical_plan(m, n, k, ldb, max_depth)) {
+    case COB_SME_RESIDENT:
         return cob_sme_resident_b(m, n, k, a, lda, b, ldb, c, ldc);
-    if (m >= 17 && n < 64)
+    case COB_SME_NARROW:
         return cob_sme_narrow(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
-    /* The direct transpose holds 768 depth elements. On uneven wide
-       panels the second pass over C costs more than packing B once. */
-    if (m >= 256 && n > 512 && n <= 2304 && n % 64 && k > 768 && k <= 1152 && k <= max_depth)
-        return cob_sme_resident_b(m, n, k, a, lda, b, ldb, c, ldc);
-    /* Avoid repeated strided reads of B once the panel outgrows L2
-       or its row stride maps the same columns to too few cache sets. */
-    if (m >= 17 && (n < 256 ||
-        (n <= 512 && ldb % 512 != 0 && (m < 256 || n % 64 != 0)) ||
-        (n <= 2304 && (k <= 192 || (ldb % 512 != 0 && k <= 1152))) ||
-        /* With only two row tiles, a second read of B from L2 costs
-           less than copying it to a new buffer. */
-        (m <= 32 && n <= 5120 && ldb % 512 != 0 && k <= 768 && (size_t)n*k <= 1536*1024) ||
-        (k <= 64 && (size_t)n*k <= 256*1024)))
+    case COB_SME_DIRECT:
         return cob_sme_direct_rows(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
-    /* A is consumed many times on wide products. Pack it once when
-       the full depth fits in one slice and bounds the workspace. */
-    if (m >= 256 && m <= 4096 && n >= 1024 && k >= 128 && k <= max_depth &&
-        (n >= 3*m || (n >= m && (n >= 3072 || (size_t)n*k >= 3*1024*1024))))
+    case COB_SME_COLUMNS:
         return cob_sme_stream_columns(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
-    if (m >= 32 && n >= 128 && k >= 128 && k <= max_depth &&
-        (m >= 256 || n <= 3*m) && (n <= 2048 || (m >= 1024 && k >= 1024)))
-        return cob_sme_resident_b(m, n, k, a, lda, b, ldb, c, ldc);
-    if (m >= 17 && m <= 512 && n >= 256 && k >= 64 &&
-        (m < 256 || n >= 2*m))
-        return cob_sme_stream_columns(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
-    if (m >= 256 && n >= 128 && k >= 128)
+    case COB_SME_ROWS:
         return cob_sme_stream_rows(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
-    return cob_sgemm_sme_packed(256, m, n, k, a, lda, b, ldb, c, ldc);
+    case COB_SME_PACKED:
+        return cob_sgemm_sme_packed(256, m, n, k, a, lda, b, ldb, c, ldc);
+    }
+    return 0;
 }

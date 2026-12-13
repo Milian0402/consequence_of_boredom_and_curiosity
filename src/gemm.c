@@ -4290,28 +4290,34 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
 #endif
 
 #if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME) && defined(COB_USE_APPLE_AMX)
+#include "cob_sme_plan.h"
+
 extern int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc, int max_depth);
 
 extern int cob_sgemm_sme_wide(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc);
 
+static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const float *a, int lda,
+    const float *b, int ldb)
+{
+    if (k < 1536)
+        return cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 16, 1);
+    /* Retain the depth coverage on small outputs but sample fewer
+       row/column pairs to bound setup relative to the product. */
+    if (m < 16 || n < 64 || (size_t)m*n <= 65536)
+        return cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 64, 1);
+    return cob_sample_dots(m, n, k, a, lda, b, ldb, 16, 64, 1);
+}
+
 /* Large, similarly directed rows and columns amplify absolute rounding
    error, especially in Strassen's sums. Keep the classical reduction for
    those inputs. For long reductions bound the number of FP32 additions
-   between FP64 updates and cap temporary storage at 4 MiB. */
+   between FP64 updates and cap the partial-sum array at 4 MiB. */
 static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda,
     const float *b, int ldb, float *c, int ldc)
 {
-    enum cob_dot_pattern pattern;
-    if (k < 1536)
-        pattern = cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 16, 1);
-    /* Retain the depth coverage on small outputs but sample fewer
-       row/column pairs to bound setup relative to the product. */
-    else if (m < 16 || n < 64 || (size_t)m*n <= 65536)
-        pattern = cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 64, 1);
-    else
-        pattern = cob_sample_dots(m, n, k, a, lda, b, ldb, 16, 64, 1);
+    const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, lda, b, ldb);
     if (pattern == COB_DOTS_MIXED) return 0;
     if (pattern == COB_DOTS_SPARSE)
         return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc, 512);
@@ -4365,12 +4371,66 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
     return 1;
 }
 
+/* An 8 x 8 NEON tile holds all sixteen accumulators in registers.
+   Load four consecutive depth entries per row so each element of A
+   can be selected by lane. This avoids entering streaming mode for
+   small products whose setup can cost more than the arithmetic. */
+static int cob_neon_tiny_shape(int m, int n, int k)
+{
+    return m >= 8 && m <= 32 && n >= 8 && n <= 32 && k >= 4 && k <= 64 &&
+        ((m | n) & 7) == 0 && k % 4 == 0 && m*n*k <= 4096;
+}
+
+static void cob_neon_tiny(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
+                          float *c, int ldc)
+{
+    for (int j = 0; j < n; j += 8) {
+        for (int i = 0; i < m; i += 8) {
+            float32x4_t sum[8][2];
+            for (int r = 0; r < 8; ++r)
+                for (int x = 0; x < 2; ++x) sum[r][x] = vdupq_n_f32(0.f);
+#pragma clang loop unroll(disable)
+            for (int p = 0; p < k; p += 4) {
+                float32x4_t left[8];
+                for (int r = 0; r < 8; ++r) left[r] = vld1q_f32(a + (size_t)(i + r) * lda + p);
+#pragma clang loop unroll(full)
+                for (int t = 0; t < 4; ++t) {
+                    const float *rhs = b + (size_t)(p + t) * ldb + j;
+                    for (int x = 0; x < 2; ++x) {
+                        float32x4_t right = vld1q_f32(rhs + x * 4);
+                        for (int r = 0; r < 8; ++r)
+                            sum[r][x] = vfmaq_n_f32(sum[r][x], right, left[r][t]);
+                    }
+                }
+            }
+            for (int r = 0; r < 8; ++r)
+                for (int x = 0; x < 2; ++x)
+                    vst1q_f32(c + (size_t)(i + r) * ldc + j + 4 * x, sum[r][x]);
+        }
+    }
+}
+
+static int cob_sme_compact_candidate(int m, int n, int k)
+{
+    return m >= 2 && m <= 256 && n >= 2 && n <= 512 && k >= 9 && k <= 128 &&
+        ((m <= 48 && n <= 48 && k <= 48) ||
+         (((m | n | k) & 15) == 0 && (n <= 32 || n % 64 == 16 || k <= 32)));
+}
+
+#if COB_SGEMM_STRASSEN1
+/* Avoid padding a large ragged output when a classical tile can
+   store its live rows and columns directly. */
+static int cob_sme_ragged_output(int m, int n, int k)
+{
+    return m >= 1536 && n >= 1536 && k >= 1536 && ((m | n) & 31);
+}
+
 /* Let the streaming kernel choose one or two levels. It accepts
    independent strides and can finish a partial row or column panel. */
-#if COB_SGEMM_STRASSEN1
-static int cob_sme_try_fused(int m, int n, int k, const float *a, int lda,
-    const float *b, int ldb, float *c, int ldc)
+static int cob_sme_fused_shape(int m, int n, int k, int lda, int ldb)
 {
+    (void)lda;
+    (void)ldb;
     const int square = m == n && n == k;
 #if defined(COB_SGEMM_STRASSEN1_MIN_DIM_DEFAULTED) && defined(COB_SGEMM_STRASSEN1_SQUARE_MIN_DIM_DEFAULTED)
     const int square_min = 2560;
@@ -4394,7 +4454,13 @@ static int cob_sme_try_fused(int m, int n, int k, const float *a, int lda,
 #else
     if (!square || n < square_min || n % 128 != 0) return 0;
 #endif
-    if (m > 16384 || n > 16384 || k > 32768 || !a || !b || !c ||
+    return m <= 16384 && n <= 16384 && k <= 32768;
+}
+
+static int cob_sme_try_fused(int m, int n, int k, const float *a, int lda,
+    const float *b, int ldb, float *c, int ldc)
+{
+    if (!cob_sme_fused_shape(m, n, k, lda, ldb) || !a || !b || !c ||
         lda < k || ldb < n || ldc < n || !cob_apple_sme2p1_available()) return 0;
     const size_t span = (size_t)(m - 1) * ldc + n;
     if (cob_f32_ranges_overlap(c, span, a, (size_t)(m - 1) * lda + k) ||
@@ -4434,6 +4500,65 @@ extern int cob_sgemm_sme_tiny(int m, int n, int k, const float* a, int lda,
 #include "cob_n2_small.inc"
 #endif
 
+#if defined(COB_WITH_STRASSEN_SME_LEAF)
+/* For bench_gemm only. Predict the preferred path for its compact,
+   disjoint inputs using the same selectors as the product. Allocation
+   failures can still send the call to a fallback. No tracing or counters
+   on the timed path. */
+__attribute__((visibility("hidden")))
+const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const float *b)
+{
+#if defined(COB_USE_APPLE_SME) && defined(COB_USE_APPLE_AMX)
+    if (!cob_apple_sme2p1_available()) return NULL;
+#if defined(COB_USE_HK15)
+    return "hk15_dispatch";
+#endif
+    if (k >= 512 && (n != 1 || k >= 4096)) {
+        const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, k, b, n);
+        if (pattern == COB_DOTS_PARALLEL) return "sme_wide_guard";
+        if (pattern == COB_DOTS_SPARSE) return "sme_sparse_guard";
+        if (pattern == COB_DOTS_COHERENT && (k > 512 || m <= 16 || n == 1))
+            return "sme_short_reductions";
+    }
+#if defined(COB_USE_SKINNY_GEMM) && defined(COB_USE_SME_FEW_ROWS)
+    if (n == 1 && k >= 64) return "sme_one_column";
+#endif
+    if (n == 1) return "matrix_vector";
+    if (cob_neon_tiny_shape(m, n, k)) return "neon_tiny";
+#if defined(COB_ENABLE_APPLE_MEDIUM_WIDE) && COB_ENABLE_APPLE_MEDIUM_WIDE
+    if (m >= 24 && m <= 55 && n >= 1024 && n <= 4096 && k >= 96 && k <= 384)
+        return "sme_medium_wide";
+#endif
+    if (cob_sme_compact_candidate(m, n, k)) {
+        switch (cob_sme_compact_plan(m, n, k)) {
+        case COB_COMPACT_EDGE: return "sme_edge";
+        case COB_COMPACT_RECT: return "sme_compact";
+        case COB_COMPACT_SMALL: return "sme_small";
+        case COB_COMPACT_NONE: break;
+        }
+    }
+#if defined(COB_USE_SKINNY_GEMM) && defined(COB_USE_SME_FEW_ROWS)
+    if (m <= COB_SKINNY_GEMM_MAX_ROWS) return "sme_few_rows";
+#endif
+#if COB_SGEMM_STRASSEN1
+    if (!cob_sme_ragged_output(m, n, k) && cob_sme_fused_shape(m, n, k, k, n))
+        return cob_sme_two_levels(m, n, k - k % 2) ? "sme_strassen2" : "sme_strassen1";
+#endif
+    switch (cob_sme_classical_plan(m, n, k, n, 2048)) {
+    case COB_SME_RESIDENT: return "sme_resident_b";
+    case COB_SME_NARROW: return "sme_narrow";
+    case COB_SME_DIRECT: return "sme_direct_rows";
+    case COB_SME_COLUMNS: return "sme_stream_columns";
+    case COB_SME_ROWS: return "sme_stream_rows";
+    case COB_SME_PACKED: return "sme_packed";
+    }
+#else
+    (void)m; (void)n; (void)k; (void)a; (void)b;
+#endif
+    return NULL;
+}
+#endif
+
 #ifdef COB_USE_HK15
 static
 #endif
@@ -4470,9 +4595,14 @@ void cob_sgemm_rowmajor_base(
         !cob_f32_ranges_overlap(c, (size_t)(m - 1) * ldc + n, b, (size_t)(k - 1) * ldb + n) &&
         cob_sgemm_sme_medium_wide(m, n, k, a, lda, b, ldb, c, ldc)) return;
 #endif
-    if (m >= 2 && m <= 256 && n >= 2 && n <= 512 && k >= 9 && k <= 128 &&
-        ((m <= 48 && n <= 48 && k <= 48) ||
-         (((m | n | k) & 15) == 0 && (n <= 32 || n % 64 == 16 || k <= 32))) &&
+    if (cob_neon_tiny_shape(m, n, k) && a && b && c && lda >= k && ldb >= n && ldc >= n &&
+        cob_apple_sme2p1_available() &&
+        !cob_f32_ranges_overlap(c, (size_t)(m - 1) * ldc + n, a, (size_t)(m - 1) * lda + k) &&
+        !cob_f32_ranges_overlap(c, (size_t)(m - 1) * ldc + n, b, (size_t)(k - 1) * ldb + n)) {
+        cob_neon_tiny(m, n, k, a, lda, b, ldb, c, ldc);
+        return;
+    }
+    if (cob_sme_compact_candidate(m, n, k) &&
         a && b && c && lda >= k && ldb >= n && ldc >= n && cob_apple_sme2p1_available() &&
         !cob_f32_ranges_overlap(c, (size_t)(m - 1) * ldc + n, a, (size_t)(m - 1) * lda + k) &&
         !cob_f32_ranges_overlap(c, (size_t)(m - 1) * ldc + n, b, (size_t)(k - 1) * ldb + n) &&
@@ -4488,7 +4618,7 @@ void cob_sgemm_rowmajor_base(
     if (cob_try_short_axes(m, n, k, a, lda, b, ldb, c, ldc)) return;
 #endif
 #if defined(COB_USE_APPLE_AMX) && defined(COB_USE_APPLE_SME) && defined(COB_WITH_STRASSEN_SME_LEAF) && COB_SGEMM_STRASSEN1
-    if (m >= 1536 && n >= 1536 && k >= 1536 && ((m | n) & 31) &&
+    if (cob_sme_ragged_output(m, n, k) &&
         a && b && c && lda >= k && ldb >= n && ldc >= n &&
         cob_sgemm_try_sme_classical(m, n, k, a, lda, b, ldb, c, ldc)) return;
     if (cob_sme_try_fused(m, n, k, a, lda, b, ldb, c, ldc)) return;

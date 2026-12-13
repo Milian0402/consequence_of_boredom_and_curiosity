@@ -49,6 +49,7 @@ ifeq ($(SME_COMPILER_OK),yes)
 SME_OBJ := $(BUILD_DIR)/strassen_sme_leaf.o
 APPLE_PIPELINE_TEST := $(BUILD_DIR)/cob_apple_pipeline_test
 SME_DEFINE := -DCOB_WITH_STRASSEN_SME_LEAF=1
+BENCH_SME_DEFINE := -DCOB_BENCH_APPLE_PIPELINE=1
 else ifeq ($(COB_STRASSEN_SME),ON)
 $(error COB_STRASSEN_SME=ON needs Apple arm64 and a compiler supporting the SME2 leaf)
 endif
@@ -193,7 +194,7 @@ $(error COB_ENABLE_X86_STREAM_B must be ON or OFF)
 endif
 
 COB_AUX_OBJS = $(STREAM_B_OBJS) $(HK_RAGGED_OBJ)
-NATIVE_KERNEL_HEADERS := src/cob_stream_b_dispatch.inc src/cob_cblas_leaf.inc src/cob_openblas_winograd.inc src/cob_hk15.inc src/cob_hk15_ragged.h third_party/fast-matmul/hk233.inc src/cob_n2_small.inc src/cob_blocked_leaf.inc src/cob_x86_cache_edge.inc src/cob_short_axes.inc src/cob_fused_strassen.inc src/cob_small_x86.inc src/cob_few_row_panel.inc
+NATIVE_KERNEL_HEADERS := src/cob_sme_plan.h src/cob_stream_b_dispatch.inc src/cob_cblas_leaf.inc src/cob_openblas_winograd.inc src/cob_hk15.inc src/cob_hk15_ragged.h third_party/fast-matmul/hk233.inc src/cob_n2_small.inc src/cob_blocked_leaf.inc src/cob_x86_cache_edge.inc src/cob_short_axes.inc src/cob_fused_strassen.inc src/cob_small_x86.inc src/cob_few_row_panel.inc
 LIB_OBJ := $(BUILD_DIR)/gemm.o
 TEST_BIN := $(BUILD_DIR)/cob_gemm_test
 STRASSEN_TEST_OBJ := $(BUILD_DIR)/gemm_strassen_test.o
@@ -235,7 +236,7 @@ endef
 $(foreach target,$(SME_OUTPUTS),$(eval $(call cob_track_sme_config,$(target))))
 save_sme_config = @printf '%s\n' '$(SME_CONFIG)' > "$@.sme-config"
 
-$(BUILD_DIR)/strassen_sme_leaf.o: $(SME_SRC) src/cob_sme_pipeline.inc src/cob_sme_strassen.inc src/cob_sme_wide.inc | $(BUILD_DIR)
+$(BUILD_DIR)/strassen_sme_leaf.o: $(SME_SRC) src/cob_sme_plan.h src/cob_sme_pipeline.inc src/cob_sme_strassen.inc src/cob_sme_wide.inc | $(BUILD_DIR)
 	$(COB_SME_CC) $(CFLAGS) $(SME_FLAGS) $(APPLE_WIDE_DEFINE) -c $(SME_SRC) -o $@
 	$(save_sme_config)
 
@@ -278,15 +279,15 @@ $(STRASSEN_SQUARE_TEST_BIN): tests/test_gemm.c include/cob_gemm.h $(STRASSEN_SQU
 	$(save_sme_config)
 
 $(BENCH_BIN): bench/bench_gemm.c include/cob_gemm.h $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(BENCH_CFLAGS) bench/bench_gemm.c $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) $(BENCH_LDFLAGS) $(BLAS_LEAF_LIBS) -o $@
+	$(CC) $(CFLAGS) $(BENCH_SME_DEFINE) $(BENCH_CFLAGS) bench/bench_gemm.c $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) $(BENCH_LDFLAGS) $(BLAS_LEAF_LIBS) -o $@
 	$(save_sme_config)
 
 $(CBLAS_BENCH_BIN): bench/bench_gemm.c include/cob_gemm.h $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) FORCE | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(CBLAS_BENCH_CFLAGS) bench/bench_gemm.c $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) $(CBLAS_LDFLAGS) $(BLAS_LEAF_LIBS) -o $@
+	$(CC) $(CFLAGS) $(BENCH_SME_DEFINE) $(CBLAS_BENCH_CFLAGS) bench/bench_gemm.c $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) $(CBLAS_LDFLAGS) $(BLAS_LEAF_LIBS) -o $@
 	$(save_sme_config)
 
 $(FORTRAN_BLAS_BENCH_BIN): bench/bench_gemm.c include/cob_gemm.h $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) FORCE | $(BUILD_DIR)
-	$(CC) $(CFLAGS) $(FORTRAN_BLAS_BENCH_CFLAGS) bench/bench_gemm.c $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) $(FORTRAN_BLAS_LDFLAGS) $(BLAS_LEAF_LIBS) -o $@
+	$(CC) $(CFLAGS) $(BENCH_SME_DEFINE) $(FORTRAN_BLAS_BENCH_CFLAGS) bench/bench_gemm.c $(LIB_OBJ) $(SME_OBJ) $(COB_AUX_OBJS) $(FORTRAN_BLAS_LDFLAGS) $(BLAS_LEAF_LIBS) -o $@
 	$(save_sme_config)
 
 ifneq ($(BLAS_LEAF_TEST),)

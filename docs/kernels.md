@@ -1,6 +1,6 @@
 # Kernels and build options
 
-COB chooses a kernel on each public call using the matrix dimensions, leading dimensions, build options and CPU features. The one-shot call includes temporary packing and workspace. The packed APIs let the caller keep a packed B, or both packed operands, across calls. [Public interface](../include/cob_gemm.h)
+COB chooses a kernel on each public call using the matrix dimensions, leading dimensions, build options and CPU features. The Apple one-shot path also samples long dot products to choose a reduction strategy. The one-shot call includes temporary packing and workspace. The packed APIs let the caller keep a packed B, or both packed operands, across calls. [Public interface](../include/cob_gemm.h)
 
 ## Configuring a build
 
@@ -32,15 +32,38 @@ An additional CMake-only option, `COB_BUILD_CHECKED_INT8=ON`, builds the separat
 
 ## Native kernels
 
-On Apple Silicon, COB uses AMX and, where available, SME2.1. The dispatcher checks hardware support and the streaming vector length. For 17–32 output rows and columns and a reduction depth of 16–48, a 16-lane FP32 SME kernel holds small products in its matrix accumulator. Selected few-row products read B directly. The optional medium-wide kernel packs A once. On compact products with 24–32 rows it reads B directly for both output tiles. For padded matrices and 33–55 rows it packs B while computing the first output tile. The compile definition `COB_DISABLE_APPLE_AMX=1` disables the Apple AMX path. [Apple compact measurements](audits/2026-11-25-ranking/m5-two-row-tiles/README.md)
+On Apple Silicon, the default build probes for SME2.1 and a 16-lane streaming vector. Where available, the one-shot dispatcher selects a kernel for the size and strides of the product. The common full tile is 16 rows by 64 columns. All work, including preparation of the next tile, runs on the calling thread.
+
+- **Small products.** An 8 × 8 NEON kernel avoids entering streaming mode for aligned tiles with at most 4,096 multiply-adds. Compact SME products use a spare accumulator tile to transpose A or share packed A between horizontal and vertical output tiles.
+- **Wide outputs.** While computing a 256-column group, the kernel copies the next group of B into a second buffer. For shallow products it can keep a wider stripe in cache. When only a few rows use B, the kernel can read those columns directly.
+- **Tall and narrow outputs.** A resident B panel lets the first two tiles of each row block prepare the next rows of A. Narrow products divide the reduction between accumulator tiles. Vector products have dedicated row and column paths.
+
+The [tile selectors](../src/cob_sme_plan.h) and [streaming kernels](../src/cob_sme_pipeline.inc) share the same eligibility rules as the benchmark's one-shot route probe. `COB_ENABLE_APPLE_MEDIUM_WIDE` retains the earlier optional path for its eligible shapes. `COB_DISABLE_APPLE_AMX=1` disables the Apple AMX dispatch, including this SME path.
 
 Arm64 also has an 8 × 8 NEON kernel. On Linux x86-64, COB can select AVX-512 or AVX2/FMA at runtime. The optional streamed-B kernel covers 24–160 rows, 1024–4096 columns and depths of 96–384, with at least eight columns per row and at most 49,152 elements in A. [x86 installed-library comparison](audits/2026-11-25-ranking/stream-b-release/README.md)
 
+### Apple accuracy on long reductions
+
+On the Apple one-shot path, K of at least 512 triggers an input check. For a single output column the threshold is 4096. Up to 16 sampled rows and columns share up to 64 depth positions. The check looks for aligned dot products, small variation in both input magnitudes and mostly empty rows or columns. This helps identify products where adding quadrants or rounding in one direction for many terms can amplify error.
+
+COB can switch to short classical reductions, combine partial sums in FP64, or use [FP64 SME arithmetic](../src/cob_sme_wide.inc) when the hardware supports it. Inputs and outputs are still FP32. These paths can be slower. Sampling cannot guarantee a fixed absolute error for arbitrary inputs. Compare the [stress cases](../tools/apple-rank/stress.py) separately from the warm signed-input timings.
+
 ## Strassen and Winograd
 
-One level of Strassen replaces eight half-size products with seven. In the default Apple configuration, the crossover for eligible compact squares is 5632 and for other eligible balanced products it is 6144. These cases have dimensions divisible by 64 and a largest-to-smallest dimension ratio of at most 4:3. Portable Strassen has a separate crossover of 1536. Eligible rectangles can use Strassen on the aligned interior, with direct edge products. The three outer scratch buffers on that route use at most 256 MiB. Leaf kernels may allocate additional packing buffers.
+One level of Strassen replaces eight half-size products with seven. On Apple SME2.1 the [fused implementation](../src/cob_sme_strassen.inc) forms the inner sums and differences while packing. It writes the first four products straight to the output quadrants, forms the difference M1 − M2 before adding M3 and keeps a column block of temporary output for M5. This order avoids cancelling two copies of a potentially much larger M4.
 
-For balanced Apple inputs with dimensions between 2048 and 8192 and a partial 32-row or 32-column output tile, COB can pad to multiples of 64 before dispatch. At 8191³ the three padding buffers add 768 MiB. Allocation failure selects the unpadded path. The optional Apple SME leaf handles complete 64-column half-product panels. [Apple crossover measurements](audits/2026-11-25-strassen-sme.md)
+In the default Apple build the fused square crossover is 2560. Eligible rectangles require a harmonic mean of at least 3072, a shortest dimension of at least 1536, an aspect ratio of at most 8 and a combined area of at most 2²⁸ elements across A, B and C. The fused path caps M and N at 16384 and K at 32768. A large product with an incomplete 32-row or 32-column output tile normally uses the classical kernel directly. An odd final depth term can be added separately.
+
+A second level uses 49 inner products in one streaming region. Each dimension of the even core must be a multiple of 128 between 4096 and 16384, with a harmonic mean of at least 6656. Three additional half-size matrices share the allocation with the packed panels. Failure to allocate the two-level workspace triggers a one-level retry.
+
+| Square side | Preferred levels for ordinary signed inputs | Workspace | One-level retry |
+|---:|---:|---:|---:|
+| 4096 | 1 | 20 MiB | — |
+| 6656 | 2 | 140.0 MiB | 34.3 MiB |
+| 9344 | 2 | 277.1 MiB | 49.0 MiB |
+| 16384 | 2 | 819.6 MiB | 95.6 MiB |
+
+These figures count the fused allocation, excluding the input and output matrices. The older Apple fallback retains the 5632 and 6144 crossovers for compact squares and balanced products. Portable Strassen has a separate crossover of 1536. [Earlier Apple crossover study](audits/2026-11-25-strassen-sme.md)
 
 On Linux, recursive Winograd handles compact square inputs from 3072 to 5120 in steps of 128. It adds 25% to the one-level temporary workspace and retries one level if allocation fails. With a BLAS provider, two levels can also handle rectangles with a shortest dimension of at least 1024, harmonic mean of at least 2048 and aspect ratio of at most 8. The core makes 49 BLAS calls. With aligned Winograd the terminal dimensions align to 16 rows, 16 columns and eight depth elements. Up to three more calls complete the depth and output fringes.
 

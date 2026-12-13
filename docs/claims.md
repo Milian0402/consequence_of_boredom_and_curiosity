@@ -29,10 +29,10 @@ In the expanded Linux comparison the original standalone ragged HK15 build reach
 Current local audit context:
 
 - Machine: Apple M5 Max.
-- Single-thread assumption: one P-core in one P-cluster.
+- One calling thread. Core placement and frequency remain under macOS control.
 - P-cluster L2: 16 MB per `sysctl hw.perflevel0.l2cachesize` (an earlier 8 MB
   note was wrong).
-- L1d: 64 KB.
+- The fastest CPU tier reports 128 KiB of L1 data cache per core (`hw.perflevel0.l1dcachesize`).
 - Page size: 16 KB.
 - Cache line: 128 B.
 - SME2.1 is available.

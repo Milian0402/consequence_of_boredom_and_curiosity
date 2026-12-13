@@ -1,0 +1,80 @@
+#ifndef COB_SME_PLAN_H
+#define COB_SME_PLAN_H
+
+#include <stddef.h>
+
+/* Shared by the streaming leaf and the untimed benchmark probe. */
+enum cob_small_plan { COB_COMPACT_NONE, COB_COMPACT_EDGE, COB_COMPACT_RECT, COB_COMPACT_SMALL };
+
+static inline enum cob_small_plan cob_sme_compact_plan(int m, int n, int k)
+{
+    /* One tile can double as the transpose if at most three output
+       tiles are active. This avoids a temporary panel for short dots. */
+    if (m <= 48 && k <= 48 && (n <= 16 || (m <= 16 && n <= 48 && (m >= 5 || n <= 32))))
+        return COB_COMPACT_EDGE;
+    /* Use the same packed A for full 16x64 tiles and the final vertical
+       strip. A narrow, naturally aligned input needs no partial tiles. */
+    if (((m | n | k) & 15) == 0 && (n % 64 == 16 || (n == 32 && m >= 48) || (k <= 32 && n >= 64)))
+        return COB_COMPACT_RECT;
+    if (m >= 33 && m < 48 && n >= 17 && n <= 48 && k >= 16 && k <= 48) return COB_COMPACT_EDGE;
+    if (m > 16 && m <= 32 && n > 16 && n <= 32 && k >= 16 && k <= 48) return COB_COMPACT_SMALL;
+    return COB_COMPACT_NONE;
+}
+
+enum cob_sme_plan {
+    COB_SME_RESIDENT,
+    COB_SME_NARROW,
+    COB_SME_DIRECT,
+    COB_SME_COLUMNS,
+    COB_SME_ROWS,
+    COB_SME_PACKED
+};
+
+static inline enum cob_sme_plan cob_sme_classical_plan(int m, int n, int k, int ldb, int max_depth)
+{
+    /* On a wide, shallow product, packing a wider stripe once avoids
+       both strided cache conflicts and repeated transposes of A. */
+    if (m >= 64 && k >= 16 && k <= 192 &&
+        (n >= 3072 || (m >= 256 && n >= 1536 && (size_t)n * k >= 128 * 1024)))
+        return COB_SME_RESIDENT;
+    if (m >= 17 && n < 64) return COB_SME_NARROW;
+    /* The direct transpose holds 768 depth elements. On uneven wide
+       panels the second pass over C costs more than packing B once. */
+    if (m >= 256 && n > 512 && n <= 2304 && n % 64 && k > 768 && k <= 1152 && k <= max_depth)
+        return COB_SME_RESIDENT;
+    /* Avoid repeated strided reads of B once the panel outgrows L2
+       or its row stride maps the same columns to too few cache sets. */
+    if (m >= 17 &&
+        (n < 256 || (n <= 512 && ldb % 512 != 0 && (m < 256 || n % 64 != 0)) ||
+         (n <= 2304 && (k <= 192 || (ldb % 512 != 0 && k <= 1152))) ||
+         /* With only two row tiles, a second read of B from L2 costs
+            less than copying it to a new buffer. */
+         (m <= 32 && n <= 5120 && ldb % 512 != 0 && k <= 768 && (size_t)n * k <= 1536 * 1024) ||
+         (k <= 64 && (size_t)n * k <= 256 * 1024)))
+        return COB_SME_DIRECT;
+    /* A is consumed many times on wide products. Pack it once when
+       the full depth fits in one slice and bounds the workspace. */
+    if (m >= 256 && m <= 4096 && n >= 1024 && k >= 128 && k <= max_depth &&
+        (n >= 3 * m || (n >= m && (n >= 3072 || (size_t)n * k >= 3 * 1024 * 1024))))
+        return COB_SME_COLUMNS;
+    if (m >= 32 && n >= 128 && k >= 128 && k <= max_depth && (m >= 256 || n <= 3 * m) &&
+        (n <= 2048 || (m >= 1024 && k >= 1024)))
+        return COB_SME_RESIDENT;
+    if (m >= 17 && m <= 512 && n >= 256 && k >= 64 && (m < 256 || n >= 2 * m))
+        return COB_SME_COLUMNS;
+    if (m >= 256 && n >= 128 && k >= 128) return COB_SME_ROWS;
+    return COB_SME_PACKED;
+}
+
+/* The caller bounds each dimension by 32768 before this test. */
+static inline int cob_sme_two_levels(int rows, int cols, int depth)
+{
+    /* The second level amortizes its three extra half-matrices only
+       on large, balanced reductions. Test the harmonic mean without
+       rounding, using the bounded dimensions. */
+    const size_t r = rows, width = cols, d = depth;
+    return !((rows | cols | depth) & 127) && rows >= 4096 && cols >= 4096 && depth >= 4096 &&
+           depth <= 16384 && 3 * r * width * d >= 6656 * (r * width + r * d + width * d);
+}
+
+#endif

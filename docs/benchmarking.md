@@ -3,6 +3,8 @@
 This is the detailed reference for measuring COB. For a quick introduction,
 start with the [README](../README.md).
 
+For the M5 Max comparison, follow the [single-thread reproduction guide](../tools/apple-rank/README.md). It rebuilds each contender, checks the answers against FP64, rotates the timing order and reports a separate score against the fastest rival for each matrix shape.
+
 ## Basic benchmark
 
 ```sh
@@ -24,10 +26,12 @@ Common controls:
 | `COB_BENCH_ITERS=N` | Run multiple GEMMs inside each timed sample. |
 | `COB_BENCH_COOLDOWN_US=N` | Cool down after each repeat. |
 | `COB_BENCH_CSV=1` | Print machine-readable rows. |
-| `COB_BENCH_ROUTE=1` | Include the selected COB route. |
+| `COB_BENCH_ROUTE=1` | Include the preferred COB route, before allocation fallbacks. |
 | `COB_BENCH_PACK_SETUP=1` | Include one-time packed-B setup cost. |
 | `COB_BENCH_ONLY=...` | Isolate `one-shot`, `packed`, `packed-AB`, `pack-setup`, or `accelerate`. `pack-setup` also needs `COB_BENCH_PACK_SETUP=1`. |
 | `COB_BENCH_HOT_SECONDS=N` | Keep one isolated row hot for profiler attachment. |
+
+On an Apple SME2.1 build the one-shot route probe runs outside timing. It shares the input checks and tile selectors with the library. It can identify a two-level Strassen product, for example. When memory is scarce the actual call may fall back to fewer levels. Packed and older CPU paths use shape-based labels.
 
 The paired harness compares every output element and defaults to the same
 `0.002` maximum absolute difference used by the correctness suite.

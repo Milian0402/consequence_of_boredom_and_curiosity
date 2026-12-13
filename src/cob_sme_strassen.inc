@@ -317,12 +317,8 @@ int cob_sgemm_sme_fused_tiles(int rows, int cols, int depth, const float *a, int
     if (rows < 32 || cols < 32 || depth < 128 || rows > 16384 || cols > 16384 || depth > 32768 ||
         rows % 2 || cols % 2 || depth % 2)
         return 0;
-    /* The second level amortizes its three extra half-matrices only
-       on large, balanced reductions. Test the harmonic mean without
-       rounding, after the bounds above make the products safe. */
     const size_t r = rows, width = cols, d = depth;
-    bool two = !((rows | cols | depth) & 127) && rows >= 4096 && cols >= 4096 && depth >= 4096 &&
-               depth <= 16384 && 3 * r * width * d >= 6656 * (r * width + r * d + width * d);
+    bool two = cob_sme_two_levels(rows, cols, depth);
     for (;;) {
         const size_t div = two ? 4 : 2;
         const size_t m = r / div, n = width / div, k = d / div;

@@ -820,6 +820,19 @@ static int cob_packed_b_small_bouter_shape(int m, int n, int k)
         (m >= 96 && m <= 128 && n >= 4096 && k >= 1024);
 }
 
+static const char* cob_preferred_route(bench_shape shape, const float* a, const float* b)
+{
+#ifdef COB_BENCH_APPLE_PIPELINE
+    extern const char* cob_apple_one_shot_hint(int, int, int, const float*, const float*);
+    const char* tag = cob_apple_one_shot_hint(shape.m, shape.n, shape.k, a, b);
+    if (tag) return tag;
+#else
+    (void)a;
+    (void)b;
+#endif
+    return cob_one_shot_route(shape);
+}
+
 static const char* cob_packed_b_route(bench_shape shape)
 {
     const int m = shape.m;
@@ -1514,7 +1527,7 @@ int main(int argc, char** argv)
         if (bench_only_matches(bench_only, "cob one-shot")) {
             run_case(
                 "cob one-shot",
-                cob_one_shot_route(shape),
+                route_enabled ? cob_preferred_route(shape, a, b) : "",
                 bench_cob_direct,
                 shape,
                 a,

@@ -384,6 +384,9 @@ if(COB_BUILD_BENCH)
         bench/bench_gemm.c
     )
     target_link_libraries(cob_gemm_bench PRIVATE cob_matmul)
+    if(TARGET cob_strassen_sme_leaf)
+        target_compile_definitions(cob_gemm_bench PRIVATE COB_BENCH_APPLE_PIPELINE=1)
+    endif()
 
     if(APPLE)
         target_compile_definitions(cob_gemm_bench PRIVATE _DARWIN_C_SOURCE)
