@@ -79,24 +79,14 @@ __attribute__((always_inline)) static inline void cob_sme_pack_columns(const flo
 }
 
 __attribute__((always_inline)) static inline void
-cob_sme_finish_tile(float *c, size_t ldc, size_t rows, size_t cols, bool first,
-                    float *scratch) __arm_streaming __arm_inout("za")
+cob_sme_finish_tile(float *c, size_t ldc, size_t rows, size_t cols,
+                    bool first) __arm_streaming __arm_inout("za")
 {
     if (rows == 16 && cols == 64) {
         if (!first) add_c_into_za(c, ldc);
         store_za(c, ldc);
-    } else if (first) {
-        cob_sme_write_short_c((int)rows, (int)cols, c, (int)ldc, 1);
     } else {
-        store_za_tile(scratch);
-        for (size_t i = 0; i < rows; ++i) {
-            for (size_t j = 0; j < cols; j += 16) {
-                const svbool_t pg = svwhilelt_b32_u64(j, cols);
-                float *out = c + i * ldc + j;
-                svfloat32_t v = svld1_f32(pg, scratch + i * 64 + j);
-                svst1_f32(pg, out, svadd_f32_m(pg, v, svld1_f32(pg, out)));
-            }
-        }
+        cob_sme_write_short_c((int)rows, (int)cols, c, (int)ldc, first);
     }
 }
 
@@ -111,6 +101,9 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_stream(size_t m, size
     const size_t panel = 64 * kc;
     float *bp = buffer, *next = buffer + 4 * panel;
     const size_t rate = m > 112 ? 8 : (m > 48 ? 4 : 2);
+    /* For larger A, reuse a small row block across the four B panels
+       before stepping to the next rows. The copy below still runs once. */
+    const size_t mc = m > 512 ? 64 : m;
     const size_t full = n / 256 * 256;
     bool ready = false;
     for (size_t t = 0; t < k; t += kc) {
@@ -139,31 +132,33 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_stream(size_t m, size
                 cob_sme_pack_columns(future + copied * ldb, ldb, depth - copied, 256,
                                      next + copied * 64, panel);
 
-            for (size_t j = 0; j < width; j += 64) {
-                float *right = active + j * kc;
-                const size_t w = min_size(64, width - j);
-                for (size_t i = 0; i < m; i += 16) {
-                    float *left = ap + i * kc;
-                    float *out = c + i * ldc + col + j;
-                    if (t && i + 32 <= m && w == 64) prefetch_c_tile(out + 16 * ldc, ldc);
-                    svzero_za();
-                    if (future && i < rate * 16) {
-                        const size_t offset = (j / 64 * rate + i / 16) * span;
-                        const float *in = future + offset * ldb;
-                        float *dest = next + offset * 64;
-                        if (rate == 2)
-                            cob_sme_advance(left, right, depth, in, ldb, dest, panel, 2);
-                        else if (rate == 4)
-                            cob_sme_advance(left, right, depth, in, ldb, dest, panel, 4);
-                        else
-                            cob_sme_advance(left, right, depth, in, ldb, dest, panel, 8);
-                        if (copied < depth)
-                            micro_kernel_1x4(left + copied * 16, right + copied * 64,
-                                             depth - copied);
-                    } else {
-                        micro_kernel_1x4(left, right, depth);
+            for (size_t row = 0; row < m; row += mc) {
+                for (size_t j = 0; j < width; j += 64) {
+                    float *right = active + j * kc;
+                    const size_t w = min_size(64, width - j);
+                    for (size_t i = row; i < min_size(m, row + mc); i += 16) {
+                        float *left = ap + i * kc;
+                        float *out = c + i * ldc + col + j;
+                        if (t && i + 32 <= m && w == 64) prefetch_c_tile(out + 16 * ldc, ldc);
+                        svzero_za();
+                        if (future && i < rate * 16) {
+                            const size_t offset = (j / 64 * rate + i / 16) * span;
+                            const float *in = future + offset * ldb;
+                            float *dest = next + offset * 64;
+                            if (rate == 2)
+                                cob_sme_advance(left, right, depth, in, ldb, dest, panel, 2);
+                            else if (rate == 4)
+                                cob_sme_advance(left, right, depth, in, ldb, dest, panel, 4);
+                            else
+                                cob_sme_advance(left, right, depth, in, ldb, dest, panel, 8);
+                            if (copied < depth)
+                                micro_kernel_1x4(left + copied * 16, right + copied * 64,
+                                                 depth - copied);
+                        } else {
+                            micro_kernel_1x4(left, right, depth);
+                        }
+                        cob_sme_finish_tile(out, ldc, min_size(16, m - i), w, t == 0);
                     }
-                    cob_sme_finish_tile(out, ldc, min_size(16, m - i), w, t == 0, scratch);
                 }
             }
             if (col < full) {
@@ -177,9 +172,10 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_stream(size_t m, size
 }
 
 static int cob_sme_stream_columns(int m, int n, int k, const float *a, int lda, const float *b,
-                                  int ldb, float *c, int ldc)
+                                  int ldb, float *c, int ldc, size_t max_depth)
 {
-    const size_t kc = min_size(m <= 112 ? 512 : 1024, ((size_t)k + 63) / 64 * 64);
+    size_t limit = m <= 112 ? 512 : (m <= 512 ? 1024 : 2048);
+    const size_t kc = min_size(min_size(limit, max_depth), ((size_t)k + 63) / 64 * 64);
     const size_t a_size = ((size_t)m + 15) / 16 * 16 * kc;
     float *workspace = aligned_alloc(128, (a_size + 2 * 256 * kc) * sizeof(float));
     if (!workspace) return 0;
@@ -219,11 +215,12 @@ cob_sme_transpose(float *dst, const float *a, size_t lda, svbool_t live) __arm_s
 }
 
 /* Narrow outputs have no reuse for packed A. Feed four transposed
-   columns directly into the outer products. For at most 16 result
-   columns ZA holds four partial sums, otherwise it holds two pairs. */
+   columns directly into the outer products. One or two bands of
+   16 output columns get four or two partial sums. Wider tiles
+   need only one set of accumulators. */
 __attribute__((always_inline)) static inline void
 cob_sme_narrow_step(svfloat32x4_t av, const float *b, size_t ldb, size_t width, size_t start,
-                    size_t depth, bool pair) __arm_streaming __arm_inout("za")
+                    size_t depth, unsigned bands) __arm_streaming __arm_inout("za")
 {
     const svbool_t all = svptrue_b32();
     const svbool_t low = svwhilelt_b32_u64(0, width);
@@ -233,7 +230,13 @@ cob_sme_narrow_step(svfloat32x4_t av, const float *b, size_t ldb, size_t width, 
         if (start + (i) >= depth) break;                                                           \
         const float *row = b + (start + (i)) * ldb;                                                \
         svfloat32_t x = svget4_f32(av, i);                                                         \
-        if (pair) {                                                                                \
+        if (bands >= 3) {                                                                          \
+            svfloat32x4_t y = svld1_f32_x4(svwhilelt_c32_u64(0, width, 4), row);                   \
+            svmopa_za32_f32_m(0, all, all, x, svget4_f32(y, 0));                                   \
+            svmopa_za32_f32_m(1, all, all, x, svget4_f32(y, 1));                                   \
+            svmopa_za32_f32_m(2, all, all, x, svget4_f32(y, 2));                                   \
+            if (bands == 4) svmopa_za32_f32_m(3, all, all, x, svget4_f32(y, 3));                   \
+        } else if (bands == 2) {                                                                   \
             svfloat32x2_t y = svld1_f32_x2(both, row);                                             \
             svmopa_za32_f32_m(tile, all, all, x, svget2_f32(y, 0));                                \
             svmopa_za32_f32_m(tile + 1, all, all, x, svget2_f32(y, 1));                            \
@@ -250,38 +253,24 @@ cob_sme_narrow_step(svfloat32x4_t av, const float *b, size_t ldb, size_t width, 
 
 __attribute__((always_inline)) static inline void
 cob_sme_narrow_block(const float *a, size_t lda, const float *b, size_t ldb, size_t height,
-                     size_t width, size_t depth, bool pair) __arm_streaming __arm_inout("za")
+                     size_t width, size_t depth, unsigned bands) __arm_streaming __arm_inout("za")
 {
     const svbool_t live = svwhilelt_b32_u64(0, depth);
     svfloat32x4_t r0 = cob_sme_zip_rows(a, lda, height, live, 0);
     svfloat32x4_t r1 = cob_sme_zip_rows(a, lda, height, live, 1);
     svfloat32x4_t r2 = cob_sme_zip_rows(a, lda, height, live, 2);
     svfloat32x4_t r3 = cob_sme_zip_rows(a, lda, height, live, 3);
-    cob_sme_narrow_step(COB_COLUMNS(0), b, ldb, width, 0, depth, pair);
-    cob_sme_narrow_step(COB_COLUMNS(1), b, ldb, width, 4, depth, pair);
-    cob_sme_narrow_step(COB_COLUMNS(2), b, ldb, width, 8, depth, pair);
-    cob_sme_narrow_step(COB_COLUMNS(3), b, ldb, width, 12, depth, pair);
+    cob_sme_narrow_step(COB_COLUMNS(0), b, ldb, width, 0, depth, bands);
+    cob_sme_narrow_step(COB_COLUMNS(1), b, ldb, width, 4, depth, bands);
+    cob_sme_narrow_step(COB_COLUMNS(2), b, ldb, width, 8, depth, bands);
+    cob_sme_narrow_step(COB_COLUMNS(3), b, ldb, width, 12, depth, bands);
 }
 #undef COB_COLUMNS
 
 __attribute__((always_inline)) static inline void
-cob_sme_narrow_tile(const float *a, size_t lda, const float *b, size_t ldb, float *c, size_t ldc,
-                    size_t height, size_t width, size_t depth, bool pair,
-                    bool add) __arm_streaming __arm_inout("za")
+cob_sme_reduce_narrow(float *c, size_t ldc, size_t height, size_t width, bool pair,
+                      bool add) __arm_streaming __arm_inout("za")
 {
-    svzero_za();
-    size_t p = 0;
-    for (; p + 16 <= depth; p += 16) {
-        if (pair && depth >= 768 && p + 64 < depth)
-            for (size_t r = 0; r < height; ++r)
-                __asm__ volatile("prfm pldl2keep, [%0]" ::"r"(a + r * lda + p + 64));
-        if (height == 16)
-            cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, 16, width, 16, pair);
-        else
-            cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, height, width, 16, pair);
-    }
-    if (p < depth)
-        cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, height, width, depth - p, pair);
     const svbool_t all = svptrue_b32();
     const svbool_t low = svwhilelt_b32_u64(0, width), high = svwhilelt_b32_u64(16, width);
     for (size_t r = 0; r < height; ++r) {
@@ -300,26 +289,71 @@ cob_sme_narrow_tile(const float *a, size_t lda, const float *b, size_t ldb, floa
     }
 }
 
+__attribute__((always_inline)) static inline void
+cob_sme_narrow_tile(const float *a, size_t lda, const float *b, size_t ldb, float *c, size_t ldc,
+                    size_t height, size_t width, size_t depth, unsigned bands,
+                    bool add) __arm_streaming __arm_inout("za")
+{
+    svzero_za();
+    size_t p = 0;
+    for (; p + 16 <= depth; p += 16) {
+        if (bands >= 2 && depth >= 512 && p + 64 < depth)
+            for (size_t r = 0; r < height; ++r)
+                __asm__ volatile("prfm pldl2keep, [%0]" ::"r"(a + r * lda + p + 64));
+        if (height == 16)
+            cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, 16, width, 16, bands);
+        else
+            cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, height, width, 16, bands);
+    }
+    if (p < depth)
+        cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, height, width, depth - p, bands);
+    if (bands >= 3)
+        cob_sme_write_short_c((int)height, (int)width, c, (int)ldc, !add);
+    else
+        cob_sme_reduce_narrow(c, ldc, height, width, bands == 2, add);
+}
+
 __arm_locally_streaming __arm_new("za") static int cob_sme_narrow(size_t m, size_t n, size_t k,
                                                                   const float *a, size_t lda,
                                                                   const float *b, size_t ldb,
-                                                                  float *c, size_t ldc, size_t max_depth)
+                                                                  float *c, size_t ldc,
+                                                                  size_t max_depth)
 {
-    if (svcntsw() != 16 || n > 32) return 0;
-    const size_t kc = min_size(n <= 16 ? 2048 : 1024, max_depth);
+    if (svcntsw() != 16 || n > 64) return 0;
+    const size_t kc = min_size(2048, max_depth);
     for (size_t t = 0; t < k; t += kc) {
         size_t depth = min_size(kc, k - t);
         for (size_t i = 0; i < m; i += 16) {
             size_t height = min_size(16, m - i);
+            const float *left = a + i * lda + t;
+            const float *right = b + t * ldb;
+            float *out = c + i * ldc;
             if (n <= 16)
-                cob_sme_narrow_tile(a + i * lda + t, lda, b + t * ldb, ldb, c + i * ldc, ldc,
-                                    height, n, depth, false, t != 0);
+                cob_sme_narrow_tile(left, lda, right, ldb, out, ldc, height, n, depth, 1, t != 0);
+            else if (n <= 32)
+                cob_sme_narrow_tile(left, lda, right, ldb, out, ldc, height, n, depth, 2, t != 0);
+            else if (n <= 48)
+                cob_sme_narrow_tile(left, lda, right, ldb, out, ldc, height, n, depth, 3, t != 0);
             else
-                cob_sme_narrow_tile(a + i * lda + t, lda, b + t * ldb, ldb, c + i * ldc, ldc,
-                                    height, n, depth, true, t != 0);
+                cob_sme_narrow_tile(left, lda, right, ldb, out, ldc, height, n, depth, 4, t != 0);
         }
     }
     return 1;
+}
+
+/* The last strip of a wider product can reuse its packed A. Split
+   the depth across ZA tiles rather than spending all four on columns
+   that would be discarded at the store. */
+__attribute__((always_inline)) static inline void
+cob_sme_last_strip(size_t k, const float *ap, const float *b, size_t ldb, float *c, size_t ldc,
+                   size_t height, size_t width, unsigned bands,
+                   bool add) __arm_streaming __arm_inout("za")
+{
+    for (size_t p = 0; p < k; p += 4) {
+        const svcount_t live = svwhilelt_c32_u64(0, (k - p) * 16, 4);
+        cob_sme_narrow_step(svld1_f32_x4(live, ap + p * 16), b, ldb, width, p, k, bands);
+    }
+    cob_sme_reduce_narrow(c, ldc, height, width, bands == 2, add);
 }
 
 /* The first pair of 64-column tiles splits the pack for the next chunk
@@ -349,54 +383,59 @@ cob_sme_advance_a(const float *ap, const float *bp, size_t depth, const float *a
     }
 }
 
-/* For short reductions let the first output tile prepare the following
-   16 rows of A. Read B in its native layout and keep each output tile in
-   ZA for all of K. No packed copy of B or heap workspace is needed. */
+/* Work from right to left so the last tile is full width. As it
+   consumes each group of 16 depth values, overwrite just that group
+   with the next 16 rows of A. Only one 64 KiB panel is needed. */
 __attribute__((always_inline)) static inline void
-cob_sme_direct_next(size_t k, const float *ap, const float *b, int ldb, svcount_t mask,
-                    const float *a, int lda, float *next) __arm_streaming __arm_inout("za")
+cob_sme_direct_next(size_t k, float *ap, const float *b, int ldb, const float *a,
+                    int lda) __arm_streaming __arm_inout("za")
 {
     for (size_t p = 0; p < k; p += 16) {
         const size_t count = min_size(16, k - p);
         const svbool_t live = svwhilelt_b32_u64(p, k);
-        cob_sme_transpose(next + p * 16, a + p, lda, live);
-        cob_sme_short_k_tile((int)count, ap + p * 16, b + p * ldb, ldb, mask);
+        cob_sme_short_k_tile((int)count, ap + p * 16, b + p * ldb, ldb, svptrue_c32());
+        cob_sme_transpose(ap + p * 16, a + p, lda, live);
     }
 }
 
-__arm_locally_streaming __arm_new("za") static int cob_sme_direct_rows(size_t m, size_t n, size_t k,
-                                                                       const float *a, int lda,
-                                                                       const float *b, int ldb,
-                                                                       float *c, int ldc)
+__arm_locally_streaming __arm_new("za") static int cob_sme_direct_rows(
+    size_t m, size_t n, size_t depth, const float *left, int lda, const float *right, int ldb,
+    float *c, int ldc, size_t max_depth)
 {
-    if (svcntsw() != 16 || k > 512) return 0;
-    _Alignas(128) float panels[2][16 * 512];
-    float *ap = panels[0], *next = panels[1];
-    const svcount_t all = svptrue_c32();
-    for (size_t i = 0; i < m; i += 16) {
-        const size_t height = min_size(16, m - i);
-        if (height < 16)
-            cob_sme_pack_short_a((int)height, (int)k, a + i * lda, lda, ap);
-        else if (!i)
-            for (size_t p = 0; p < k; p += 16)
-                cob_sme_transpose(ap + p * 16, a + p, lda, svwhilelt_b32_u64(p, k));
-        for (size_t j = 0; j < n; j += 64) {
-            const size_t width = min_size(64, n - j);
-            const svcount_t live = width == 64 ? all : svwhilelt_c32_u64(0, width, 4);
-            float *out = c + i * ldc + j;
-            svzero_za();
-            if (j == 0 && m - i >= 32)
-                cob_sme_direct_next(k, ap, b, ldb, live, a + (i + 16) * lda, lda, next);
-            else
-                cob_sme_short_k_tile((int)k, ap, b + j, ldb, live);
-            if (width == 64 && height == 16)
-                store_za(out, ldc);
-            else
-                cob_sme_write_short_c((int)height, (int)width, out, ldc, 1);
+    if (svcntsw() != 16 || n < 64) return 0;
+    const size_t kc = min_size(1024, max_depth);
+    _Alignas(128) float ap[16 * 1024];
+    for (size_t t = 0; t < depth; t += kc) {
+        const float *a = left + t, *b = right + t * ldb;
+        const size_t k = min_size(kc, depth - t);
+        const svcount_t all = svptrue_c32();
+        for (size_t i = 0; i < m; i += 16) {
+            const size_t height = min_size(16, m - i);
+            if (height < 16)
+                cob_sme_pack_short_a((int)height, (int)k, a + i * lda, lda, ap);
+            else if (!i)
+                for (size_t p = 0; p < k; p += 16)
+                    cob_sme_transpose(ap + p * 16, a + p, lda, svwhilelt_b32_u64(p, k));
+            for (size_t tiles = (n + 63) / 64; tiles > 0; --tiles) {
+                const size_t j = (tiles - 1) * 64;
+                const size_t width = min_size(64, n - j);
+                const svcount_t live = width == 64 ? all : svwhilelt_c32_u64(0, width, 4);
+                float *out = c + i * ldc + j;
+                svzero_za();
+                if (width <= 32) {
+                    if (width <= 16)
+                        cob_sme_last_strip(k, ap, b + j, ldb, out, ldc, height, width, 1, t != 0);
+                    else
+                        cob_sme_last_strip(k, ap, b + j, ldb, out, ldc, height, width, 2, t != 0);
+                    continue;
+                }
+                if (j == 0 && m - i >= 32)
+                    cob_sme_direct_next(k, ap, b, ldb, a + (i + 16) * lda, lda);
+                else
+                    cob_sme_short_k_tile((int)k, ap, b + j, ldb, live);
+                cob_sme_finish_tile(out, ldc, height, width, t == 0);
+            }
         }
-        float *tmp = ap;
-        ap = next;
-        next = tmp;
     }
     return 1;
 }
@@ -524,7 +563,7 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_rows(size_t m, size_t
                         } else {
                             micro_kernel_1x4(left, right, depth);
                         }
-                        cob_sme_finish_tile(out, ldc, min_size(16, height - i), w, t == 0, scratch);
+                        cob_sme_finish_tile(out, ldc, min_size(16, height - i), w, t == 0);
                     }
                 }
                 float *tmp = ap;

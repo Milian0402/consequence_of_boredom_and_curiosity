@@ -1831,18 +1831,25 @@ int cob_sgemm_sme_medium_wide(int m, int n, int k, const float *a, int lda,
 int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc, int max_depth)
 {
-    if (m >= 17 && n <= 32)
+    if (m >= 17 && n < 64)
         return cob_sme_narrow(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
-    if (m >= 17 && k <= 512 &&
-        ((k <= 64 && (size_t)n*k <= 256*1024) || n <= 448 ||
-         (n <= 1024 && (m <= 128 || k <= 192)) || (n <= 2048 && (k <= 64 || m <= 32))))
-        return cob_sme_direct_rows(m, n, k, a, lda, b, ldb, c, ldc);
+    /* Avoid repeated strided reads of B once the panel outgrows L2
+       or its row stride maps the same columns to too few cache sets. */
+    if (m >= 17 && (n < 256 ||
+        (n <= 512 && ldb % 512 != 0 && (m < 256 || n % 64 != 0)) ||
+        (n <= 2304 && (k <= 192 || (ldb % 512 != 0 && k <= 1152))) ||
+        (k <= 64 && (size_t)n*k <= 256*1024)))
+        return cob_sme_direct_rows(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
+    /* A is consumed many times on wide products. Pack it once when
+       the full depth fits in one slice and bounds the workspace. */
+    if (m > 512 && m <= 4096 && n >= 3072 && n >= m && k >= 128 && k <= max_depth)
+        return cob_sme_stream_columns(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
     if (m >= 32 && n >= 128 && k >= 128 && k <= max_depth &&
         (m >= 256 || n <= 3*m) && (n <= 2048 || (m >= 1024 && k >= 1024)))
         return cob_sme_resident_b(m, n, k, a, lda, b, ldb, c, ldc);
     if (m >= 17 && m <= 512 && n >= 256 && k >= 64 &&
         (m < 256 || n >= 2*m))
-        return cob_sme_stream_columns(m, n, k, a, lda, b, ldb, c, ldc);
+        return cob_sme_stream_columns(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
     if (m >= 256 && n >= 128 && k >= 128)
         return cob_sme_stream_rows(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
     return cob_sgemm_sme_packed(256, m, n, k, a, lda, b, ldb, c, ldc);
