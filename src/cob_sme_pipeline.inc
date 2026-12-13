@@ -241,6 +241,120 @@ cob_sme_advance_a(const float *ap, const float *bp, size_t depth, const float *a
     }
 }
 
+/* For short reductions let the first output tile prepare the following
+   16 rows of A. Read B in its native layout and keep each output tile in
+   ZA for all of K. No packed copy of B or heap workspace is needed. */
+__attribute__((always_inline)) static inline void
+cob_sme_direct_next(size_t k, const float *ap, const float *b, int ldb, svcount_t mask,
+                    const float *a, int lda, float *next) __arm_streaming __arm_inout("za")
+{
+    for (size_t p = 0; p < k; p += 16) {
+        const size_t count = min_size(16, k - p);
+        const svbool_t live = svwhilelt_b32_u64(p, k);
+        cob_sme_transpose(next + p * 16, a + p, lda, live);
+        cob_sme_short_k_tile((int)count, ap + p * 16, b + p * ldb, ldb, mask);
+    }
+}
+
+__arm_locally_streaming __arm_new("za") static int cob_sme_direct_rows(size_t m, size_t n, size_t k,
+                                                                       const float *a, int lda,
+                                                                       const float *b, int ldb,
+                                                                       float *c, int ldc)
+{
+    if (svcntsw() != 16 || k > 512) return 0;
+    _Alignas(128) float panels[2][16 * 512];
+    float *ap = panels[0], *next = panels[1];
+    const svcount_t all = svptrue_c32();
+    for (size_t i = 0; i < m; i += 16) {
+        const size_t height = min_size(16, m - i);
+        if (height < 16)
+            cob_sme_pack_short_a((int)height, (int)k, a + i * lda, lda, ap);
+        else if (!i)
+            for (size_t p = 0; p < k; p += 16)
+                cob_sme_transpose(ap + p * 16, a + p, lda, svwhilelt_b32_u64(p, k));
+        for (size_t j = 0; j < n; j += 64) {
+            const size_t width = min_size(64, n - j);
+            const svcount_t live = width == 64 ? all : svwhilelt_c32_u64(0, width, 4);
+            float *out = c + i * ldc + j;
+            svzero_za();
+            if (j == 0 && m - i >= 32)
+                cob_sme_direct_next(k, ap, b, ldb, live, a + (i + 16) * lda, lda, next);
+            else
+                cob_sme_short_k_tile((int)k, ap, b + j, ldb, live);
+            if (width == 64 && height == 16)
+                store_za(out, ldc);
+            else
+                cob_sme_transfer_short_c((int)height, (int)width, out, ldc, 1);
+        }
+        float *tmp = ap;
+        ap = next;
+        next = tmp;
+    }
+    return 1;
+}
+
+/* If B fits comfortably in L2, compute the first 16 output rows while
+   packing B, then stream over the remaining rows. Alternate two A panels.
+   The first two output tiles of each full row panel pack the next panel. */
+__arm_locally_streaming __arm_new("za") static int cob_sme_resident(size_t m, size_t n, size_t k,
+                                                                    const float *a, size_t lda,
+                                                                    const float *b, size_t ldb,
+                                                                    float *c, size_t ldc, float *ap,
+                                                                    size_t kc)
+{
+    if (svcntsw() != 16) return 0;
+    _Alignas(64) float scratch[16 * 64];
+    float *next = ap + 16 * kc;
+    float *bp = ap + 32 * kc;
+    for (size_t r = 0; r < 32; r += 16)
+        for (size_t p = 0; p < k; p += 16)
+            cob_sme_transpose(ap + r * kc + p * 16, a + r * lda + p, lda, svwhilelt_b32_u64(p, k));
+    for (size_t j = 0; j < n; j += 64) {
+        const size_t width = min_size(64, n - j);
+        if (width == 64) {
+            cob_wide_first((int)k, ap, b + j, (int)ldb, svptrue_c32(), bp + j * kc);
+            store_za(c + j, ldc);
+        } else {
+            cob_wide_first((int)k, ap, b + j, (int)ldb, svwhilelt_c32_u64(0, width, 4),
+                           bp + j * kc);
+            cob_sme_transfer_short_c(16, (int)width, c + j, (int)ldc, 1);
+        }
+    }
+    for (size_t i = 16; i < m; i += 16) {
+        float *tmp = ap;
+        ap = next;
+        next = tmp;
+        const size_t height = min_size(16, m - i);
+        if (height < 16) pack_A_block(a, lda, i, height, 0, k, kc, ap, scratch);
+        for (size_t j = 0; j < n; j += 64) {
+            const size_t width = min_size(64, n - j);
+            svzero_za();
+            if (m - i >= 32 && j < 128)
+                cob_sme_advance_a(ap, bp + j * kc, k, a + (i + 16) * lda, lda, next, j != 0);
+            else
+                micro_kernel_1x4(ap, bp + j * kc, k);
+            float *out = c + i * ldc + j;
+            if (height == 16 && width == 64)
+                store_za(out, ldc);
+            else
+                cob_sme_transfer_short_c((int)height, (int)width, out, (int)ldc, 1);
+        }
+    }
+    return 1;
+}
+
+static int cob_sme_resident_b(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
+                              float *c, int ldc)
+{
+    const size_t kc = ((size_t)k + 63) / 64 * 64;
+    const size_t nc = ((size_t)n + 63) / 64 * 64;
+    float *workspace = aligned_alloc(128, (32 + nc) * kc * sizeof(float));
+    if (!workspace) return 0;
+    int ok = cob_sme_resident(m, n, k, a, lda, b, ldb, c, ldc, workspace, kc);
+    free(workspace);
+    return ok;
+}
+
 /* Reuse one B block for all rows. Pack successive 64-row A blocks while
    computing their predecessors. The last full block can instead fill the
    spare B buffer for the next column or depth block. */
@@ -307,10 +421,14 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_rows(size_t m, size_t
 }
 
 static int cob_sme_stream_rows(int m, int n, int k, const float *a, int lda, const float *b,
-                               int ldb, float *c, int ldc)
+                               int ldb, float *c, int ldc, size_t max_depth)
 {
-    const size_t nc = min_size(512, ((size_t)n + 63) / 64 * 64);
-    const size_t kc = min_size(1024, ((size_t)k + 63) / 64 * 64);
+    /* Keep both B buffers and the A panels in cache. Very wide products
+       benefit from reading each A block fewer times. */
+    const size_t width = n >= 4096 ? 1024 : 512;
+    if (n > 512 && n < 4096) max_depth = min_size(max_depth, 1024);
+    const size_t nc = min_size(width, ((size_t)n + 63) / 64 * 64);
+    const size_t kc = min_size(max_depth, ((size_t)k + 63) / 64 * 64);
     float *workspace = aligned_alloc(128, (2 * 64 + 2 * nc) * kc * sizeof(float));
     if (!workspace) return 0;
     int ok =

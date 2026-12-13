@@ -3699,6 +3699,8 @@ static void cob_strassen_merge_product(
 #endif
 
 #if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME)
+extern int cob_sgemm_sme_fused_tiles(int m, int n, int k, const float* a, int lda,
+    const float* b, int ldb, float* c, int ldc);
 extern int cob_sgemm_strassen_fused_square(int n, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc);
 extern int cob_sgemm_strassen_sme_leaf(int m, int n, int k,
@@ -4230,48 +4232,52 @@ extern int cob_sgemm_sme_one_column(int m, int k, const float* a, int lda,
 #endif
 
 #if defined(COB_USE_HK15) || (defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME) && defined(COB_USE_APPLE_AMX))
-/* Dense operands can have similarly directed rows and columns even when
-   their norms are well balanced. A large dot then accumulates systematic
-   absolute error in the signed combinations. Compare sixteen rows and columns
-   at sixty-four shared depth positions. The scale-free cosine test also
-   detects different sign profiles in different parts of the output. */
-static int cob_has_coherent_dots(int m, int n, int k, const float* a, int lda,
-    const float* b, int ldb)
+/* Sample a few row/column pairs at common depth positions. Test squared
+   cosines to avoid square roots. Highly aligned inputs can round in the
+   same direction repeatedly, even in a classical product. This is a risk
+   estimate, not a forward-error bound. */
+enum cob_dot_pattern { COB_DOTS_MIXED, COB_DOTS_COHERENT, COB_DOTS_PARALLEL };
+
+static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a, int lda,
+    const float* b, int ldb, int lines)
 {
-    enum { lines = 16, depths = 64 };
-    if (m < lines || n < lines || k < depths) return 0;
-    double rhs[depths][lines], norm_b[lines] = {0};
+    enum { depths = 64 };
+    if (m < lines || n < lines || k < depths) return COB_DOTS_MIXED;
+    double rhs[depths][16], norm_b[16] = {0};
     for (int t = 0; t < depths; ++t) {
-        const int p = (size_t)(2*t+1)*k/(2*depths);
+        const int p = (int)((size_t)(2*t+1)*k/(2*depths));
         for (int j = 0; j < lines; ++j) {
-            const int col = (size_t)(2*j+1)*n/(2*lines);
+            const int col = (int)((size_t)(2*j+1)*n/(2*lines));
             const double y = b[(size_t)p*ldb+col];
             rhs[t][j] = y;
             norm_b[j] += y*y;
         }
     }
-    int hits = 0;
+    int hits = 0, parallel = 0;
     for (int i = 0; i < lines; ++i) {
-        const int row = (size_t)(2*i+1)*m/(2*lines);
+        const int row = (int)((size_t)(2*i+1)*m/(2*lines));
         const float* lhs = a+(size_t)row*lda;
-        double dot[lines] = {0}, norm_a = 0.;
+        double dot[16] = {0}, norm_a = 0.;
         for (int t = 0; t < depths; ++t) {
             const double x = lhs[(size_t)(2*t+1)*k/(2*depths)];
             norm_a += x*x;
             for (int j = 0; j < lines; ++j) dot[j] += x*rhs[t][j];
         }
         for (int j = 0; j < lines; ++j) {
-            /* Absolute cosine exceeds 1/2; test squared values to avoid sqrt. */
-            if (4.*dot[j]*dot[j] > norm_a*norm_b[j] && ++hits == 4) return 1;
+            const double sq = dot[j]*dot[j], norms = norm_a*norm_b[j];
+            if (sq > 0.25*norms) ++hits;
+            if (sq > 0.95*norms && ++parallel == 4) return COB_DOTS_PARALLEL;
         }
     }
-    return 0;
+    return hits >= 4 ? COB_DOTS_COHERENT : COB_DOTS_MIXED;
 }
-
 #endif
 
 #if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME) && defined(COB_USE_APPLE_AMX)
 extern int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
+    const float* b, int ldb, float* c, int ldc, int max_depth);
+
+extern int cob_sgemm_sme_wide(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc);
 
 /* Large, similarly directed rows and columns amplify absolute rounding
@@ -4281,11 +4287,21 @@ extern int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
 static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda,
     const float *b, int ldb, float *c, int ldc)
 {
-    if (k < 8192)
-        return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc);
+    const enum cob_dot_pattern pattern = (k < 1536 || m < 16)
+        ? cob_sample_dots(m, n, k, a, lda, b, ldb, 4)
+        : cob_sample_dots(m, n, k, a, lda, b, ldb, 16);
+    if (pattern == COB_DOTS_MIXED) return 0;
+    if (pattern == COB_DOTS_PARALLEL) {
+        int f64 = 0;
+        size_t size = sizeof(f64);
+        if (!sysctlbyname("hw.optional.arm.FEAT_SME_F64F64", &f64, &size, NULL, 0) && f64 &&
+            cob_sgemm_sme_wide(m, n, k, a, lda, b, ldb, c, ldc)) return 1;
+    } else if (k < 6144) {
+        return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc, 1024);
+    }
 
     const int mc = cob_min_i32(m, 512), nc = cob_min_i32(n, 1024);
-    const int kc = k >= 24576 ? 256 : 512;
+    const int kc = pattern == COB_DOTS_PARALLEL ? 8 : (k >= 24576 ? 256 : 512);
     double *sum = cob_aligned_alloc(128, (size_t)mc * nc * sizeof(*sum));
     if (!sum) return 0;
     for (size_t i = 0; i < (size_t)m; i += mc) {
@@ -4297,7 +4313,7 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
             for (size_t p = 0; p < (size_t)k; p += kc) {
                 const int depth = cob_min_i32(kc, k - (int)p);
                 if (!cob_sgemm_sme_classical(rows, cols, depth, a + i*lda + p, lda,
-                                             b + p*ldb + j, ldb, out, ldc)) {
+                                             b + p*ldb + j, ldb, out, ldc, 1024)) {
                     free(sum);
                     return 0;
                 }
@@ -4314,16 +4330,50 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
     return 1;
 }
 
+/* Preserve the two-level schedule on large aligned squares. The one-level
+   kernel handles partial panels and independent leading dimensions. */
+#if COB_SGEMM_STRASSEN1
+static int cob_sme_try_fused(int m, int n, int k, const float *a, int lda,
+    const float *b, int ldb, float *c, int ldc)
+{
+    const int square = m == n && n == k;
+    if (square && n >= 8192 && n % 256 == 0 && lda == k && ldb == n) return 0;
+#if defined(COB_SGEMM_STRASSEN1_MIN_DIM_DEFAULTED) && defined(COB_SGEMM_STRASSEN1_SQUARE_MIN_DIM_DEFAULTED)
+    const int square_min = 2560;
+#else
+    const int square_min = COB_SGEMM_STRASSEN1_SQUARE_MIN_DIM;
+#endif
+#if defined(COB_USE_RECTANGULAR_STRASSEN)
+    if (square) {
+        if (n < square_min) return 0;
+    } else if (!cob_strassen_rectangle_is_eligible(m, n, k)) {
+        return 0;
+    }
+#else
+    if (!square || n < square_min || n % 128 != 0) return 0;
+#endif
+    if (m > 16384 || n > 16384 || k > 32768 || !a || !b || !c ||
+        lda < k || ldb < n || ldc < n || !cob_apple_sme2p1_available()) return 0;
+    const size_t span = (size_t)(m - 1) * ldc + n;
+    if (cob_f32_ranges_overlap(c, span, a, (size_t)(m - 1) * lda + k) ||
+        cob_f32_ranges_overlap(c, span, b, (size_t)(k - 1) * ldb + n)) return 0;
+    const int rows = m - m % 2, cols = n - n % 2, depth = k - k % 2;
+    if (!cob_sgemm_sme_fused_tiles(rows, cols, depth, a, lda, b, ldb, c, ldc)) return 0;
+#if defined(COB_USE_RECTANGULAR_STRASSEN)
+    cob_strassen_complete_edges(m, n, k, rows, cols, depth, a, lda, b, ldb, c, ldc);
+#endif
+    return 1;
+}
+#endif
+
 static int cob_sgemm_try_sme_classical(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc)
 {
-    if (m < 17 || (m < 64 && n < 256) || n < 64 || k < 64 ||
-        (m < 256 && n < 256 && k < 256) ||
-        !cob_apple_sme2p1_available()) return 0;
+    if (m < 17 || n < 16 || k < 8 || !cob_apple_sme2p1_available()) return 0;
     const size_t c_span = (size_t)(m - 1) * ldc + n;
     if (cob_f32_ranges_overlap(c, c_span, a, (size_t)(m - 1) * lda + k) ||
         cob_f32_ranges_overlap(c, c_span, b, (size_t)(k - 1) * ldb + n)) return 0;
-    return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc);
+    return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc, 2048);
 }
 #endif
 
@@ -4366,11 +4416,10 @@ void cob_sgemm_rowmajor_base(
     if (cob_n2_try_sgemm(m, n, k, a, lda, b, ldb, c, ldc)) return;
 #endif
 #if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME) && defined(COB_USE_APPLE_AMX)
-    if (k >= 4096 && m >= 17 && n >= 128 && a && b && c &&
+    if (k >= 512 && m >= 8 && n >= 64 && a && b && c &&
         lda >= k && ldb >= n && ldc >= n && cob_apple_sme2p1_available() &&
         !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, a, (size_t)(m-1)*lda+k) &&
         !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, b, (size_t)(k-1)*ldb+n) &&
-        cob_has_coherent_dots(m, n, k, a, lda, b, ldb) &&
         cob_sme_coherent_product(m, n, k, a, lda, b, ldb, c, ldc)) return;
 #if defined(COB_ENABLE_APPLE_MEDIUM_WIDE) && COB_ENABLE_APPLE_MEDIUM_WIDE
     if (m >= 24 && m <= 55 && n >= 1024 && n <= 4096 && k >= 96 && k <= 384 &&
@@ -4380,6 +4429,7 @@ void cob_sgemm_rowmajor_base(
         cob_sgemm_sme_medium_wide(m, n, k, a, lda, b, ldb, c, ldc)) return;
 #endif
     if (m >= 16 && m <= 96 && n >= 16 && n <= 96 && k >= 16 && k <= 96 &&
+        (m < 48 || n < 48 || (n > 80 && n % 32 == 0)) &&
         a && b && c && lda >= k && ldb >= n && ldc >= n && cob_apple_sme2p1_available() &&
         !cob_f32_ranges_overlap(c, (size_t)(m - 1) * ldc + n, a, (size_t)(m - 1) * lda + k) &&
         !cob_f32_ranges_overlap(c, (size_t)(m - 1) * ldc + n, b, (size_t)(k - 1) * ldb + n) &&
@@ -4395,19 +4445,10 @@ void cob_sgemm_rowmajor_base(
     if (cob_try_short_axes(m, n, k, a, lda, b, ldb, c, ldc)) return;
 #endif
 #if defined(COB_USE_APPLE_AMX) && defined(COB_USE_APPLE_SME) && defined(COB_WITH_STRASSEN_SME_LEAF) && COB_SGEMM_STRASSEN1
-#if defined(COB_SGEMM_STRASSEN1_MIN_DIM_DEFAULTED) && defined(COB_SGEMM_STRASSEN1_SQUARE_MIN_DIM_DEFAULTED)
-    const int fused_min_dim = 4096;
-#else
-    const int fused_min_dim = COB_SGEMM_STRASSEN1_SQUARE_MIN_DIM;
-#endif
-    if (m == n && n == k && n >= fused_min_dim && n <= 16384 && n % 128 == 0 &&
-        (n < 8192 || n % 256 != 0 || lda != k || ldb != n) &&
-        a && b && c && lda >= k && ldb >= n && ldc >= n && cob_apple_sme2p1_available() &&
-        !cob_f32_ranges_overlap(c, (size_t)(m - 1) * ldc + n, a, (size_t)(m - 1) * lda + k) &&
-        !cob_f32_ranges_overlap(c, (size_t)(m - 1) * ldc + n, b, (size_t)(k - 1) * ldb + n) &&
-        cob_sgemm_strassen_fused_square(n, a, lda, b, ldb, c, ldc)) {
-        return;
-    }
+    if (m >= 1536 && n >= 1536 && k >= 1536 && ((m | n) & 31) &&
+        a && b && c && lda >= k && ldb >= n && ldc >= n &&
+        cob_sgemm_try_sme_classical(m, n, k, a, lda, b, ldb, c, ldc)) return;
+    if (cob_sme_try_fused(m, n, k, a, lda, b, ldb, c, ldc)) return;
 #endif
 #if defined(COB_USE_SKINNY_GEMM) && defined(COB_USE_SME_FEW_ROWS)
     if (n == 1 && m >= 16 && k >= 64 && a && b && c && lda >= k && ldb > 0 && ldc > 0 &&

@@ -1055,17 +1055,16 @@ int cob_sgemm_sme_one_column(int m, int k, const float* a, int lda,
     return 1;
 }
 
-/* The fused path accepts full 128-column square tiles. Each operand is
+/* Each half-product uses 16-row tiles and 64-element K steps. Each operand is
    either one quadrant or the elementwise sum/difference of two quadrants.
    Combine while loading the native leaf's packed representation. */
 #include <stddef.h>
 
 __attribute__((always_inline))
-static inline svfloat32x4_t load_four(const float* src, ptrdiff_t delta, int sign)
+static inline svfloat32x4_t load_four(const float* src, ptrdiff_t delta, int sign, svcount_t p4)
     __arm_streaming
 {
     const svbool_t pg = svptrue_b32();
-    const svcount_t p4 = svptrue_c32();
     const svfloat32x4_t first = svld1_f32_x4(p4, src);
     if (!sign) return first;
     const svfloat32x4_t second = svld1_f32_x4(p4, src + delta);
@@ -1084,13 +1083,33 @@ static inline void fused_pack_a(const float* src, ptrdiff_t delta, int sign,
     const svbool_t pg = svptrue_b32();
     const svcount_t p4 = svptrue_c32();
     const svfloat32_t zu = svundef_f32();
-    for (size_t i = 0; i < rows; i += 16) {
+    for (size_t i = 0; i + 16 <= rows; i += 16) {
         float* const pA = packed + i * kc;
         const float* row = src + i * ld + kk;
         for (size_t kp = 0; kp < klen; kp += 64) {
-#define LINEAR_LOAD(pred, ptr) load_four((ptr), delta, sign)
+            const svcount_t live = klen - kp >= 64 ? p4 : svwhilelt_c32_u64(0, klen - kp, 4);
+#define LINEAR_LOAD(pred, ptr) load_four((ptr), delta, sign, live)
             FK_PACK_A_WITH(row + kp, ld, LINEAR_LOAD);
 #undef LINEAR_LOAD
+        }
+    }
+    if (rows % 16) {
+        /* Only the last row tile needs padding. Materialize valid rows
+           before the transpose so no source address crosses the quadrant. */
+        _Alignas(64) float stage[16*64];
+        const size_t i = rows / 16 * 16;
+        float* const pA = packed + i*kc;
+        const svfloat32_t z = svdup_f32(0);
+        const svfloat32x4_t zero = svcreate4_f32(z, z, z, z);
+        for (size_t r = rows-i; r < 16; ++r)
+            svst1_f32_x4(p4, stage + r*64, zero);
+        for (size_t kp = 0; kp < klen; kp += 64) {
+            const svcount_t live = svwhilelt_c32_u64(0, klen - kp, 4);
+            for (size_t r = 0; r < rows-i; ++r) {
+                const float* row = src + (i+r)*ld + kk + kp;
+                svst1_f32_x4(p4, stage + r*64, load_four(row, delta, sign, live));
+            }
+            FK_PACK_A_KP_CHUNK(stage, 64);
         }
     }
 }
@@ -1104,14 +1123,15 @@ static inline void fused_pack_b(const float* src, ptrdiff_t delta, int sign, siz
         const float* row = src + (kk + p) * ld + jj;
         float* panel = packed + p * 64;
         for (size_t j = 0; j < nn; j += 64) {
-            svst1_f32_x4(p4, panel, load_four(row + j, delta, sign));
+            const svcount_t live = nn-j>=64 ? p4 : svwhilelt_c32_u64(0, nn-j, 4);
+            svst1_f32_x4(p4, panel, load_four(row + j, delta, sign, live));
             if (j + 64 < nn) panel += kc * 64;
         }
     }
 }
 
 typedef struct {
-    size_t h, kc, nc, lda, ldb, ldc;
+    size_t m, n, k, kc, nc, lda, ldb, ldc;
     float* packed_a;
     float* packed_b;
     float* product;
@@ -1128,44 +1148,45 @@ static void fused_product(FusedWorkspace* w, const float* a, const float* a2, in
     const float* b, const float* b2, int add_b, float* c, size_t ldc, bool accumulate)
     __arm_streaming __arm_inout("za")
 {
-    const size_t h = w->h, kc = w->kc, nc = w->nc;
+    const size_t m = w->m, n = w->n, k = w->k, kc = w->kc, nc = w->nc;
     const ptrdiff_t da = a2 ? a2 - a : 0, db = b2 ? b2 - b : 0;
     PfCursor cursor = {0};
-    for (size_t kk = 0; kk < h; kk += kc) {
-        size_t klen = min_size(kc, h - kk);
-        if (add_a == 0) fused_pack_a(a, 0, 0, w->lda, h, kk, klen, kc, w->packed_a);
-        else if (add_a > 0) fused_pack_a(a, da, 1, w->lda, h, kk, klen, kc, w->packed_a);
-        else fused_pack_a(a, da, -1, w->lda, h, kk, klen, kc, w->packed_a);
-        for (size_t jj = 0; jj < h; jj += nc) {
-            size_t nn = min_size(nc, h - jj);
+    _Alignas(64) float scratch[16*64];
+    for (size_t kk = 0; kk < k; kk += kc) {
+        size_t klen = min_size(kc, k - kk);
+        if (add_a == 0) fused_pack_a(a, 0, 0, w->lda, m, kk, klen, kc, w->packed_a);
+        else if (add_a > 0) fused_pack_a(a, da, 1, w->lda, m, kk, klen, kc, w->packed_a);
+        else fused_pack_a(a, da, -1, w->lda, m, kk, klen, kc, w->packed_a);
+        for (size_t jj = 0; jj < n; jj += nc) {
+            size_t nn = min_size(nc, n - jj);
             if (add_b == 0) fused_pack_b(b, 0, 0, w->ldb, jj, nn, kk, klen, kc, w->packed_b);
             else if (add_b > 0) fused_pack_b(b, db, 1, w->ldb, jj, nn, kk, klen, kc, w->packed_b);
             else fused_pack_b(b, db, -1, w->ldb, jj, nn, kk, klen, kc, w->packed_b);
-            for (size_t i = 0; i < h; i += COB_FUSED_MC) {
-                const size_t mm = min_size(COB_FUSED_MC, h - i);
+            for (size_t i = 0; i < m; i += COB_FUSED_MC) {
+                const size_t mm = min_size(COB_FUSED_MC, m - i);
                 compute_block(c, ldc, i, mm, jj, nn, klen,
                     kk == 0 && !accumulate, kc, kc, w->packed_a + i * kc,
-                    w->packed_b, NULL, &cursor);
+                    w->packed_b, scratch, &cursor);
             }
         }
     }
 }
 
 __arm_locally_streaming __arm_new("za")
-static int fused_square(FusedWorkspace* w, const float* a, const float* b, float* c)
+static int fused_tiles(FusedWorkspace* w, const float* a, const float* b, float* c)
 {
     if (svcntsw() != 16) return 0;
-    const svbool_t pg = svptrue_b32();
-    const size_t h = w->h, ldc = w->ldc;
-    const float *a11 = a, *a12 = a + h, *a21 = a + h*w->lda, *a22 = a21 + h;
-    const float *b11 = b, *b12 = b + h, *b21 = b + h*w->ldb, *b22 = b21 + h;
-    float *c11 = c, *c12 = c + h, *c21 = c + h*ldc, *c22 = c21 + h;
+    const size_t m = w->m, n = w->n, k = w->k, ldc = w->ldc;
+    const float *a11 = a, *a12 = a + k, *a21 = a + m*w->lda, *a22 = a21 + k;
+    const float *b11 = b, *b12 = b + n, *b21 = b + k*w->ldb, *b22 = b21 + n;
+    float *c11 = c, *c12 = c + n, *c21 = c + m*ldc, *c22 = c21 + n;
     fused_product(w, a21, a22, 1, b11, NULL, 0, c21, ldc, false);
     fused_product(w, a11, NULL, 0, b12, b22, -1, c12, ldc, false);
     fused_product(w, a22, NULL, 0, b21, b11, -1, c11, ldc, false);
     fused_product(w, a11, a22, 1, b11, b22, 1, c22, ldc, false);
-    for (size_t i = 0; i < h; ++i) {
-        for (size_t j = 0; j < h; j += 16) {
+    for (size_t i = 0; i < m; ++i) {
+        for (size_t j = 0; j < n; j += 16) {
+            const svbool_t pg = svwhilelt_b32_u64(j, n);
             size_t pos = i*ldc + j;
             svfloat32_t m1 = svld1_f32(pg, c22+pos), m2 = svld1_f32(pg, c21+pos);
             svfloat32_t m3 = svld1_f32(pg, c12+pos), m4 = svld1_f32(pg, c11+pos);
@@ -1174,11 +1195,12 @@ static int fused_square(FusedWorkspace* w, const float* a, const float* b, float
             svst1_f32(pg, c22+pos, svadd_f32_x(pg, svsub_f32_x(pg, m1, m2), m3));
         }
     }
-    fused_product(w, a11, a12, 1, b22, NULL, 0, w->product, h, false);
-    for (size_t i = 0; i < h; ++i) {
-        for (size_t j = 0; j < h; j += 16) {
+    fused_product(w, a11, a12, 1, b22, NULL, 0, w->product, n, false);
+    for (size_t i = 0; i < m; ++i) {
+        for (size_t j = 0; j < n; j += 16) {
+            const svbool_t pg = svwhilelt_b32_u64(j, n);
             size_t pos = i*ldc+j;
-            svfloat32_t m5 = svld1_f32(pg, w->product+i*h+j);
+            svfloat32_t m5 = svld1_f32(pg, w->product+i*n+j);
             svst1_f32(pg, c11+pos, svsub_f32_x(pg, svld1_f32(pg, c11+pos), m5));
             svst1_f32(pg, c12+pos, svadd_f32_x(pg, svld1_f32(pg, c12+pos), m5));
         }
@@ -1189,27 +1211,40 @@ static int fused_square(FusedWorkspace* w, const float* a, const float* b, float
 }
 
 #ifndef COB_FUSED_KC
-#define COB_FUSED_KC 1024
+#define COB_FUSED_KC 1536
 #endif
 #ifndef COB_FUSED_NC
-#define COB_FUSED_NC 1024
+#define COB_FUSED_NC 1536
+#endif
+#if COB_FUSED_MC < 16 || COB_FUSED_MC % 16 || COB_FUSED_NC < 64 || COB_FUSED_NC % 64 || \
+    COB_FUSED_KC < 64 || COB_FUSED_KC % 64
+#error "Fused blocks require 16-row, 64-column and 64-depth alignment"
 #endif
 
-int cob_sgemm_strassen_fused_square(int n, const float* a, int lda,
+int cob_sgemm_sme_fused_tiles(int rows, int cols, int depth, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc)
 {
-    if (n < 128 || n > 16384 || n % 128 != 0) return 0;
-    size_t h = (size_t)n / 2, kc = min_size(h, COB_FUSED_KC), nc = min_size(h, COB_FUSED_NC);
-    size_t packed_a = h * kc, packed_b = nc * kc, output = h * h;
+    if (rows < 32 || cols < 32 || depth < 128 || rows > 16384 || cols > 16384 ||
+        depth > 32768 || rows%2 || cols%2 || depth%2) return 0;
+    const size_t m = rows/2, n = cols/2, k = depth/2;
+    const size_t kc = min_size((k+63)/64*64, COB_FUSED_KC);
+    const size_t nc = min_size((n+63)/64*64, COB_FUSED_NC);
+    const size_t packed_a = (m+15)/16*16*kc, packed_b = nc*kc, output = (m*n+15)/16*16;
     float* workspace = aligned_alloc(64, (packed_a + packed_b + output) * sizeof(float));
     if (!workspace) return 0;
-    FusedWorkspace w = {h, kc, nc, (size_t)lda, (size_t)ldb, (size_t)ldc,
+    FusedWorkspace w = {m, n, k, kc, nc, (size_t)lda, (size_t)ldb, (size_t)ldc,
                         workspace, workspace + packed_a, workspace + packed_a + packed_b};
-    int ok = fused_square(&w, a, b, c);
+    int ok = fused_tiles(&w, a, b, c);
     free(workspace);
     return ok;
 }
 
+int cob_sgemm_strassen_fused_square(int n, const float* a, int lda,
+    const float* b, int ldb, float* c, int ldc)
+{
+    if (n < 128 || n % 128 != 0) return 0;
+    return cob_sgemm_sme_fused_tiles(n, n, n, a, lda, b, ldb, c, ldc);
+}
 /* A packed 16-row panel feeds four 16-column SME tiles for small SGEMM. */
 __attribute__((always_inline))
 static inline void cob_sme_tiny_step(int groups,int p,svbool_t rows,svbool_t c0,svbool_t c1,
@@ -1675,35 +1710,6 @@ int cob_sgemm_sme_tiny(int m, int n, int k, const float *a, int lda, const float
     return cob_sme_tiny_legacy(m, n, k, a, lda, b, ldb, c, ldc);
 }
 
-/* With few rows and a short reduction, re-reading B directly costs less
-   than packing it. This path also supports independent row strides. */
-__arm_locally_streaming __arm_new("za") static int
-cob_sme_direct_columns(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
-                       float *c, int ldc, float *packed_a, size_t depth)
-{
-    if (svcntsw() != 16) return 0;
-    _Alignas(64) float stage[16 * 64];
-    pack_A_block(a, lda, 0, m, 0, k, depth, packed_a, stage);
-
-    for (int col = 0; col < n; col += 64) {
-        const int width = n - col < 64 ? n - col : 64;
-        for (int row = 0; row < m; row += 16) {
-            const int height = m - row < 16 ? m - row : 16;
-            const float *left = packed_a + row * depth;
-            float *dst = c + (size_t)row * ldc + col;
-            svzero_za();
-            if (width == 64)
-                cob_sme_short_k_tile(k, left, b + col, ldb, svptrue_c32());
-            else
-                cob_sme_short_k_tile(k, left, b + col, ldb, svwhilelt_c32_u64(0, (unsigned)width, 4));
-            if (width == 64 && height == 16) store_za(dst, ldc);
-            else cob_sme_transfer_short_c(height, width, dst, ldc, 1);
-        }
-    }
-    return 1;
-}
-
-#if defined(COB_ENABLE_APPLE_MEDIUM_WIDE) && COB_ENABLE_APPLE_MEDIUM_WIDE
 /* Stream one 64-column B panel through the first row tile. Keeping its packed
    copy in the cache lets every subsequent A panel use the existing SME kernel. */
 __attribute__((always_inline)) static inline void
@@ -1735,6 +1741,35 @@ cob_wide_first(int k, const float *ap, const float *b, int ldb, svcount_t cols,
         COB_WIDE_STEP(av, p);
     }
 #undef COB_WIDE_STEP
+}
+
+#if defined(COB_ENABLE_APPLE_MEDIUM_WIDE) && COB_ENABLE_APPLE_MEDIUM_WIDE
+/* With few rows and a short reduction, re-reading B directly costs less
+   than packing it. This path also supports independent row strides. */
+__arm_locally_streaming __arm_new("za") static int
+cob_sme_direct_columns(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
+                       float *c, int ldc, float *packed_a, size_t depth)
+{
+    if (svcntsw() != 16) return 0;
+    _Alignas(64) float stage[16 * 64];
+    pack_A_block(a, lda, 0, m, 0, k, depth, packed_a, stage);
+
+    for (int col = 0; col < n; col += 64) {
+        const int width = n - col < 64 ? n - col : 64;
+        for (int row = 0; row < m; row += 16) {
+            const int height = m - row < 16 ? m - row : 16;
+            const float *left = packed_a + row * depth;
+            float *dst = c + (size_t)row * ldc + col;
+            svzero_za();
+            if (width == 64)
+                cob_sme_short_k_tile(k, left, b + col, ldb, svptrue_c32());
+            else
+                cob_sme_short_k_tile(k, left, b + col, ldb, svwhilelt_c32_u64(0, (unsigned)width, 4));
+            if (width == 64 && height == 16) store_za(dst, ldc);
+            else cob_sme_transfer_short_c(height, width, dst, ldc, 1);
+        }
+    }
+    return 1;
 }
 
 __arm_locally_streaming __arm_new("za") static int
@@ -1783,19 +1818,22 @@ int cob_sgemm_sme_medium_wide(int m, int n, int k, const float *a, int lda,
 #endif
 
 #include "../../src/cob_sme_pipeline.inc"
+#include "../../src/cob_sme_wide.inc"
 
 int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
-    const float* b, int ldb, float* c, int ldc)
+    const float* b, int ldb, float* c, int ldc, int max_depth)
 {
-    if (m >= 17 && m <= 64 && n >= 128 && n <= 2048 && k <= (m > 32 ? 256 : 512)) {
-        _Alignas(128) float ap[32 * 512];
-        return cob_sme_direct_columns(m, n, k, a, lda, b, ldb, c, ldc, ap,
-                                      ((size_t)k + 63) / 64 * 64);
-    }
+    if (m >= 17 && k <= 512 &&
+        ((k <= 64 && (size_t)n*k <= 256*1024) || n <= 448 ||
+         (n <= 1024 && (m <= 128 || k <= 192)) || (n <= 2048 && (k <= 64 || m <= 32))))
+        return cob_sme_direct_rows(m, n, k, a, lda, b, ldb, c, ldc);
+    if (m >= 32 && n >= 128 && n <= 1536 && k >= 128 && k <= max_depth &&
+        n * k <= 768 * 1024 && (m < 256 || n <= 768))
+        return cob_sme_resident_b(m, n, k, a, lda, b, ldb, c, ldc);
     if (m >= 17 && m <= 512 && n >= 256 && k >= 64 &&
         (m < 256 || n >= 2*m))
         return cob_sme_stream_columns(m, n, k, a, lda, b, ldb, c, ldc);
     if (m >= 256 && n >= 128 && k >= 128)
-        return cob_sme_stream_rows(m, n, k, a, lda, b, ldb, c, ldc);
+        return cob_sme_stream_rows(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
     return cob_sgemm_sme_packed(256, m, n, k, a, lda, b, ldb, c, ldc);
 }

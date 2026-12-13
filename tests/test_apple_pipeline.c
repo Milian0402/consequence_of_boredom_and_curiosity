@@ -1,5 +1,5 @@
 /* Independent strides, partial panels, and both sides of the SME buffer
-   boundaries. Dyadic inputs keep all products and partial sums exact in
+   boundaries. Small dyadic inputs keep the mixed and positive sums exact in
    FP32. Coprime periods allow a cheap check of every output, even at long K. */
 #include "cob_gemm.h"
 
@@ -7,6 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
+
+extern int cob_sgemm_sme_fused_tiles(int, int, int, const float *, int, const float *, int, float *,
+                                     int);
+
+enum fixture { MIXED, POSITIVE, PARALLEL, FUSED };
 
 enum { rows = 17, cols = 19, guard = 29 };
 
@@ -31,7 +37,7 @@ static float value(int i, int p, int positive)
     return (v - (positive ? 0 : 7)) / 16.0f;
 }
 
-static int check(int m, int n, int k, int pad, int positive)
+static int check(int m, int n, int k, int pad, enum fixture kind)
 {
     const int lda = k + 3 * pad, ldb = n + 5 * pad, ldc = n + 7 * pad;
     const size_t na = (size_t)m * lda, nb = (size_t)k * ldb, nc = (size_t)m * ldc;
@@ -39,9 +45,14 @@ static int check(int m, int n, int k, int pad, int positive)
     float *a0 = matrix(na), *b0 = matrix(nb);
     double ref[rows][cols] = {{0}};
     for (int i = 0; i < m; ++i)
-        for (int p = 0; p < k; ++p) a[(size_t)i * lda + p] = value(i % rows, p, positive);
+        for (int p = 0; p < k; ++p)
+            a[(size_t)i * lda + p] =
+                kind == PARALLEL ? 0.75f : value(i % rows, p, kind == POSITIVE);
     for (int p = 0; p < k; ++p)
-        for (int j = 0; j < n; ++j) b[(size_t)p * ldb + j] = value(j % cols, k - 1 - p, positive);
+        for (int j = 0; j < n; ++j)
+            b[(size_t)p * ldb + j] = kind == PARALLEL
+                                         ? 10923.0f / 16384.0f
+                                         : value(j % cols, k - 1 - p, kind == POSITIVE);
     memcpy(a0, a, na * sizeof(*a));
     memcpy(b0, b, nb * sizeof(*b));
     for (int i = 0; i < rows && i < m; ++i)
@@ -51,14 +62,21 @@ static int check(int m, int n, int k, int pad, int positive)
 
     int ok = 1;
     for (int pass = 0; pass < 2 && ok; ++pass) {
-        cob_sgemm_rowmajor(m, n, k, a, lda, b, ldb, c, ldc);
+        if (kind == FUSED) {
+            if (!cob_sgemm_sme_fused_tiles(m, n, k, a, lda, b, ldb, c, ldc)) {
+                ok = 0;
+                break;
+            }
+        } else {
+            cob_sgemm_rowmajor(m, n, k, a, lda, b, ldb, c, ldc);
+        }
         ok = intact(a, na) && intact(b, nb) && intact(c, nc) && !memcmp(a, a0, na * sizeof(*a)) &&
              !memcmp(b, b0, nb * sizeof(*b));
         for (int i = 0; i < m && ok; ++i) {
             for (int j = 0; j < n && ok; ++j) {
                 float actual = c[(size_t)i * ldc + j];
                 double expected = ref[i % rows][j % cols];
-                if (actual != expected) {
+                if (actual != (float)expected) {
                     fprintf(stderr, "at (%d,%d) got %g, expected %g\n", i, j, actual, expected);
                     ok = 0;
                 }
@@ -78,20 +96,41 @@ static int check(int m, int n, int k, int pad, int positive)
 
 int main(void)
 {
-    const int cases[][3] = {{16, 257, 65},    {17, 256, 64},     {31, 257, 511},   {32, 2048, 512},
-                            {33, 577, 255},   {48, 513, 257},    {49, 769, 513},   {63, 512, 1024},
-                            {64, 255, 256},   {64, 513, 1025},   {65, 641, 127},   {112, 256, 1025},
-                            {113, 512, 129},  {128, 2112, 2049}, {255, 511, 65},   {256, 128, 128},
-                            {256, 255, 513},  {256, 256, 256},   {256, 512, 512},  {257, 513, 1023},
-                            {257, 514, 1024}, {320, 257, 159},   {511, 1025, 65},  {512, 1024, 127},
-                            {513, 577, 161},  {576, 513, 137},   {640, 1024, 256}, {320, 768, 2049},
-                            {321, 129, 4097}, {256, 256, 4096},  {273, 513, 2079}, {512, 512, 512}};
+    int sme = 0;
+    size_t size = sizeof(sme);
+    if (sysctlbyname("hw.optional.arm.FEAT_SME2p1", &sme, &size, NULL, 0) || !sme) {
+        puts("Skipping Apple pipeline tests on a CPU without SME2.1");
+        return EXIT_SUCCESS;
+    }
+    const int cases[][3] = {
+        {17, 16, 8},       {17, 33, 23},      {31, 64, 15},     {32, 65, 16},     {33, 16, 513},
+        {47, 47, 48},      {48, 48, 48},      {49, 47, 45},     {81, 93, 82},     {137, 193, 92},
+        {97, 97, 97},      {51, 255, 255},    {52, 1024, 511},  {48, 513, 31},    {32, 1024, 513},
+        {67, 1024, 511},   {191, 2048, 33},   {320, 1153, 512}, {321, 1793, 513}, {321, 2049, 513},
+        {320, 1024, 1024}, {320, 1025, 2049}, {513, 2112, 513}, {320, 4097, 287}, {576, 1088, 2048},
+        {129, 385, 576},   {16, 257, 65},     {17, 256, 64},    {31, 257, 511},   {32, 2048, 512},
+        {33, 577, 255},    {48, 513, 257},    {49, 769, 513},   {63, 512, 1024},  {64, 255, 256},
+        {64, 513, 1025},   {65, 641, 127},    {112, 256, 1025}, {113, 512, 129},  {128, 2112, 2049},
+        {255, 511, 65},    {256, 128, 128},   {256, 255, 513},  {256, 256, 256},  {256, 512, 512},
+        {257, 513, 1023},  {257, 514, 1024},  {320, 257, 159},  {511, 1025, 65},  {512, 1024, 127},
+        {513, 577, 161},   {576, 513, 137},   {640, 1024, 256}, {320, 768, 2049}, {321, 129, 4097},
+        {256, 256, 4096},  {273, 513, 2079},  {512, 512, 512}};
     const size_t count = sizeof(cases) / sizeof(*cases);
     for (size_t i = 0; i < count; ++i)
         for (int pad = 0; pad <= 1; ++pad)
-            if (!check(cases[i][0], cases[i][1], cases[i][2], pad, 0)) return EXIT_FAILURE;
+            if (!check(cases[i][0], cases[i][1], cases[i][2], pad, MIXED)) return EXIT_FAILURE;
     /* Multiple output chunks in each direction and a short final K slice. */
-    if (!check(513, 129, 8195, 1, 1) || !check(17, 1025, 24577, 1, 1)) return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 2);
+    if (!check(513, 129, 8195, 1, POSITIVE) || !check(17, 1025, 24577, 1, POSITIVE))
+        return EXIT_FAILURE;
+    /* Each term is 0.5 + 2^-16. A naive 1024-term sum loses half the
+       increments. Cross both boundaries of the wider workspace. */
+    if (!check(17, 128, 4096, 1, PARALLEL) || !check(513, 515, 1025, 1, PARALLEL))
+        return EXIT_FAILURE;
+    /* Exercise the fused leaf directly as well as the public selection.
+       Odd-sized quadrants, separate strides and more than one K and N block. */
+    if (!check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
+        !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
+        return EXIT_FAILURE;
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 8);
     return EXIT_SUCCESS;
 }
