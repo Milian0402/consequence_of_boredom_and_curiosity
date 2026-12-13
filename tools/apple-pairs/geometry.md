@@ -1,0 +1,21 @@
+# Additional rectangular and boundary checks
+
+The [initial comparison](../apple-rank/protocol.md) remains tied to its measured implementation, [8dd7d09](https://github.com/Milian0402/consequence_of_boredom_and_curiosity/commit/8dd7d095aba8e04664c9fd8759e6e0b525a4211d). The second study asks whether subsequent changes generalize, including on long reductions between full 256-column groups. The initial confirmation list exposed that weakness. It can no longer serve as an independent test of changes motivated by that finding.
+
+[The generator](geometry.py) freezes 492 distinct shapes before selecting follow-up kernels. It uses integer draws from a SHA-256 sequence with a separate counter for each group. The first four groups were generated before looking at confirmation results. The last three followed the first confirmation pass. Three shapes overlap the earlier eight lists. Keep them in their original positions and show the result excluding those repeats as well.
+
+| Panel | Shapes | Dimensions | Target multiply-adds per batch |
+|---|---:|---|---:|
+| tiny | 200 | Forty per work band, from 1 to 16,384 multiply-adds | 8 million |
+| thin | 72 | One to sixteen rows, alternating full tiles and clipped edges | 100 million |
+| fringe | 32 | Large squares and rectangles covering all four remainders modulo four | 4 billion |
+| blocks | 16 | Eight large aligned squares and eight rectangles eligible for two Strassen levels | 4 billion |
+| long | 64 | Long reductions with widths from two to 39 tiles, plus clipped versions | 1 billion |
+| medium | 72 | Shorter reductions over nine row heights and four width bands | 1 billion |
+| general | 36 | Six each of square, deep, small batch, medium batch, large batch and tall products | 4 billion |
+
+Compare the follow-up library with the original measured one, MaxMulSK and upstream OpenBLAS. For every panel except the two largest by arithmetic cost (`blocks` and `fringe`), also time MpGEMM, Apple Accelerate CBLAS, KleidiAI fixed and Eigen. On `tiny` substitute the cached LIBXSMM entry for Eigen. Keep the two COB versions separate from the external rivals.
+
+Use the same [executable](../apple-rank/bench.cpp), accuracy limit, one-thread controls and [paired time ratios](../apple-rank/score.py) as the initial ranking. Use seeds 39019, 40528, 48907 and 51732, reversing the list for even seeds. Each seed runs one balanced cycle. On the largest products one call is already longer than the target. For very small products the harness caps a batch at 65,536 calls.
+
+Report every measured panel separately. The selected rivals cover different subsets of the original field. Avoid combining a tiny product and a many-second multiply into one headline score.
