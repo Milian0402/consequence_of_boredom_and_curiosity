@@ -22,6 +22,15 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def schedule(panel, m, n, k):
+    batch = min(65536, max(1, WORK // (m * n * k)))
+    if panel != "rotating":
+        return batch, 1
+    size = 4 * (m * k + k * n + m * n)
+    copies = min(1024, max(3, ((128 << 20) + size - 1) // size))
+    return max(1, batch // copies) * copies, copies
+
+
 def load(panel, folder):
     protocol = folder / "protocol"
     if not protocol.is_dir():
@@ -46,7 +55,7 @@ def load(panel, folder):
             data = csv.DictReader(source)
             for index, case in enumerate(cases if seed % 2 else reversed(cases)):
                 m, n, k = map(int, case[1:])
-                batch = min(65536, max(1, WORK // (m * n * k)))
+                batch, copies = schedule(panel, m, n, k)
                 initial = {}
                 for r in range(ROUNDS):
                     for position in range(len(METHODS)):
@@ -58,8 +67,8 @@ def load(panel, folder):
                         step = (p + 1) // 2 if p % 2 else -(p // 2)
                         method = METHODS[(seed + index + r + step) % len(METHODS)]
                         require(method == row["name"], f"{where} unexpected method")
-                        require([int(row[x]) for x in ("seed", "round", "position", "batch")] ==
-                                [seed, r, position, batch], f"{where} invalid pairing")
+                        require([int(row[x]) for x in ("seed", "round", "position", "batch", "copies")] ==
+                                [seed, r, position, batch, copies], f"{where} invalid pairing")
                         us, error, process, caller = (float(row[f]) for f in
                                                       ("us", "error", "process_us", "thread_us"))
                         require(all(math.isfinite(x) and x > 0 for x in (us, process, caller)), where)
@@ -108,7 +117,7 @@ def summary(name, records):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("panel", choices=("public", "unseen", "edges"))
+    parser.add_argument("panel", choices=("public", "unseen", "edges", "rotating", "large"))
     parser.add_argument("folder", type=Path)
     parser.add_argument("--table", type=Path)
     args = parser.parse_args()

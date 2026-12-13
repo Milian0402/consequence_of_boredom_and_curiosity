@@ -1,6 +1,6 @@
 # Reproduce the Apple single-thread comparison
 
-The [protocol](protocol.md) and shape lists predate the kernel changes. All dimensions are M, N, K. The test times one complete row-major FP32 multiply with fresh packing inside each call. Every method sees the same matrices, output address, thread, timing function and balanced schedule. This measures repeated calls with warm memory. A call to a cached prepacked interface would be a different workload.
+The [protocol](protocol.md) and three ranking lists predate the kernel changes. All dimensions are M, N, K. The test times one complete row-major FP32 multiply with fresh packing inside each call. Every method sees the same matrices, output address, thread, timing function and balanced schedule. This measures repeated calls with warm memory. A call to a cached prepacked interface would be a different workload.
 
 ## Build and run
 
@@ -15,13 +15,17 @@ python3 build/measurements/protocol/stress.py build/field > build/measurements/s
 
 The build pulls pinned source revisions into the new field directory. For an offline build, supply absolute paths to clean checkouts of those commits in `MAXMULSK`, `MPGEMM`, `EIGEN`, `ULMBLAS`, `BLIS`, `KLEIDIAI` and `OPENBLAS_SOURCE`. Set `OPENBLAS_ROOT` to change the installed OpenBLAS prefix. Both COB revisions come from local Git objects. An explicit `COB_REF` builds the archived commit even in a working tree with outstanding changes. Use the run script from that same revision. The benchmark records source revisions, toolchain, binary hashes and a copy of the exact timing and scoring code.
 
+The last argument to `run.sh` can optionally be `rank` or `controls` to run a subset. The default runs both. The ranking panels are `public`, `unseen` and `edges`. They use signed uniform inputs in [−0.5, 0.5). The build directory retains local sources and binaries.
+
+Two controls were added during development and scored separately. The `large` control repeats the 9344-square size from the earlier repository comparison. The `rotating` control uses nine layouts and signed values in [−1, 1). Each trial cycles through complete independent sets of A, B and C totaling at least 128 MiB. The set count is the ceiling of 128 MiB divided by the combined size of A, B and C, clamped to 3–1024. Every set receives the full correctness check. The timer includes iteration through the set pointers and all multiplications, with allocation and validation outside the timed interval. A buffer rotation is not a cache flush.
+
 ## Replay without a Mac
 
 Use Python 3.9 or later. Each replay validates ordering, seed, batch sizes, CPU time, errors and completeness before calculating any score. When replaying archived results without a local `protocol` directory, use the scorer at the measured revision.
 
 ```sh
 python3 tools/apple-rank/test_score.py
-for panel in public unseen edges; do
+for panel in public unseen edges rotating large; do
     python3 tools/apple-rank/score.py "$panel" build/measurements
 done
 ```
@@ -38,4 +42,4 @@ For each shape, take the median of the paired rival time divided by the COB time
 
 Every timed method first fills a NaN-poisoned output. The harness checks every element against binary64 DGEMM, both inputs and allocation boundaries. Each timed batch checks the middle element and output guards. The process-to-caller CPU time ratio must be within 2% of one per method and shape. This is a check for additional CPU workers. It cannot guarantee constant frequency or pin the caller to a particular core.
 
-The separate `guards` executable places inaccessible pages immediately before or after each row. The `stress.py` run compares old and new COB on positive, sign-paired, shifted, periodic and other correlated inputs. Its results are excluded from the speed ranking. The absolute error limit of 0.002 applies to the tested distributions. It is not a bound for arbitrary FP32 matrices.
+The separate `guards` executable places inaccessible pages immediately before or after each row. The `stress.py` run compares old and new COB on positive, sign-paired, shifted, periodic and other correlated inputs. Its results are excluded from the speed ranking. The absolute error limit of 0.002 applies only to the tested distributions. Arbitrary FP32 matrices can exceed it.

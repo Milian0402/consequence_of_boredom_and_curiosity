@@ -1,10 +1,16 @@
 #!/bin/bash
 # Paired seeds balance both sweep direction and timing order.
 set -euo pipefail
-if [[ $# != 2 || ! -x "$1/bench" ]]; then
-    echo "Usage: bash tools/apple-rank/run.sh BUILD_DIRECTORY NEW_RESULTS_DIRECTORY" >&2
+if [[ $# -lt 2 || $# -gt 3 || ! -x "$1/bench" ]]; then
+    echo "Usage: bash tools/apple-rank/run.sh BUILD_DIRECTORY NEW_RESULTS_DIRECTORY [rank|controls|all]" >&2
     exit 2
 fi
+case "${3:-all}" in
+    rank) panels=(public unseen edges) ;;
+    controls) panels=(rotating large) ;;
+    all) panels=(public unseen edges rotating large) ;;
+    *) echo "Invalid panel group" >&2; exit 2 ;;
+esac
 runner=$(cd "$(dirname "$0")" && pwd)/run.sh
 mkdir "$2"
 out=$(cd "$2" && pwd)
@@ -23,12 +29,14 @@ methods=(cob=./cob.dylib base=./base.dylib maxmul=./peers.dylib:maxmul
          mp=./peers.dylib:mp apple=./peers.dylib:apple eigen=./eigen.dylib
          fixed=./fixed.dylib elastic=./elastic.dylib openblas=./openblas.dylib ulm=./ulm.dylib
          blis=./blis.dylib brew=./brew.dylib)
-for panel in public unseen edges; do
+for panel in "${panels[@]}"; do
+    command=(./bench)
+    if [[ $panel == rotating ]]; then command+=(--rotate); fi
     for seed in 2309 4218 6637 8716; do
         file="$out/$panel-$seed.csv"
         echo "Timing $panel with seed $seed" >&2
         if (( seed % 2 )); then cat "$tools/$panel.txt"; else tail -r "$tools/$panel.txt"; fi |
-            ./bench "$seed" "${#methods[@]}" 4e9 "${methods[@]}" > "$file"
+            "${command[@]}" "$seed" "${#methods[@]}" 4e9 "${methods[@]}" > "$file"
         gzip -n "$file"
     done
     python3 "$tools/score.py" "$panel" "$out" --table "$out/$panel.csv"

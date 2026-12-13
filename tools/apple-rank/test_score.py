@@ -10,6 +10,11 @@ import score
 
 
 class TestReplay(unittest.TestCase):
+    def test_batch(self):
+        self.assertEqual(score.schedule("public", 256, 256, 256), (238, 1))
+        self.assertEqual(score.schedule("rotating", 23, 1379, 199), (540, 108))
+        self.assertEqual(score.schedule("rotating", 4096, 4096, 4096), (3, 3))
+
     def test_paired(self):
         # This shape's fastest rival by median raw time differs from the
         # fastest by paired ratios. The rival must also stay fixed per shape.
@@ -36,12 +41,12 @@ class TestReplay(unittest.TestCase):
                     with gzip.open(folder / f"test-{seed}.csv.gz", "wt") as dest:
                         writer = csv.writer(dest)
                         writer.writerow("family m n k seed round position name batch us error "
-                                        "process_us thread_us".split())
+                                        "process_us thread_us copies".split())
                         for r in range(score.ROUNDS):
                             seq = shifts if seed % 2 else shifts[::-1]
                             for pos, shift in enumerate(seq):
                                 name = names[(r + seed + shift) % len(names)]
-                                row = ["square", 256, 256, 256, seed, r, pos, name, 238, 1, 0, 1, 1]
+                                row = ["square", 256, 256, 256, seed, r, pos, name, 238, 1, 0, 1, 1, 1]
                                 if change and not (r or pos):
                                     if change[0] is None:
                                         continue
@@ -53,7 +58,7 @@ class TestReplay(unittest.TestCase):
                 timings, _, _ = score.load("test", folder)
                 self.assertEqual(len(timings), 1)
                 for change in [(None, None), (6, 1), (7, "missing"), (8, 237),
-                               (9, "nan"), (10, .003), (11, 500)]:
+                               (9, "nan"), (10, .003), (11, 500), (13, 3)]:
                     write(4, change)
                     with self.assertRaises(ValueError):
                         score.load("test", folder)
