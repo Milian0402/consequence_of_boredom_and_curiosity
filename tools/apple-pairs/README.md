@@ -48,6 +48,18 @@ python3 tools/apple-pairs/unit.py build/unit --build build/field --table
 python3 tools/apple-pairs/unit.py build/unit
 ```
 
+## Repository benchmark inputs
+
+[The native comparison](native.py) uses the same 35 public cases with the [repository benchmark generator](../../bench/bench_gemm.c). Seed zero uses the benchmark's initial state. For three more streams add 17777 times the seed to the dimension expression before the XOR. Fill A first and B second without resetting the generator. Each value is one of 2,001 fractions from −1000/997 through 1000/997. Coincidental equal values can affect the decision to use wider sums.
+
+The four external entries are MaxMulSK, MpGEMM, Apple Accelerate and OpenBLAS. Compare with the prior measured COB build `6617064` in the same process. Each seed has six balanced rounds per shape. As with the doubled-input comparison, stop collection above 0.008 and require at most 0.002 on every seed for a method to qualify on a shape. Keep both rankings available.
+
+```sh
+python3 tools/apple-pairs/test_native.py
+python3 tools/apple-pairs/native.py build/native --build build/release-field --previous build/followup --table
+python3 tools/apple-pairs/native.py build/native
+```
+
 ## Other input values and row strides
 
 The [input comparison](structured.py) asks how much the result changes when identical dimensions have different data. It also checks separately padded row strides. The [per-shape driver](structured.inc) uses the library loader, guards, clock types, thread policy and CSV header from the original warm benchmark. It checks every output against FP64, all padding and both inputs before timing. Each panel uses a complete balanced order for each of four new seeds, with a target of two billion multiply-adds per batch and at least one product. Values always enter and leave through FP32 buffers.
@@ -79,7 +91,7 @@ python3 tools/apple-pairs/structured.py build/structured
 
 A separate [accuracy check](rounding.py) repeats a row and a column over a full product. All outputs have a common reference. Each reference multiplication is exact in binary64 and Python's `math.fsum` sums the terms. The minimum and maximum cover every output element. It tests short sums close to a rounding boundary, inputs with little overlap in their nonzero terms, and alternating bands of different signs and magnitudes. NumPy supplies storage and repeatable FP32 inputs.
 
-[The allocation check](fault.c) injects failures at specific workspace requests. It includes a multiply that has already written a partial result and three compact products whose column packing buffer is unavailable. A patch of strongly correlated entries across four adjacent tiles also exercises late failures while repairing an otherwise ordinary result. The public function must recompute the full output, preserve stride padding and meet the same absolute-error limit. The fault test builds from source and needs an Apple processor with SME2.1.
+[The allocation check](fault.c) injects failures at specific workspace requests. It includes a multiply that has already written a partial result and three compact products whose column packing buffer is unavailable. A patch of strongly correlated entries across four adjacent tiles also exercises late failures while repairing an otherwise ordinary result. The public function must recompute the full output, preserve stride padding and meet the same absolute-error limit. A packed-B multiply rejects its first scratch allocation and then all scratch allocations. The next multiply reuses both packed inputs with no scratch. The fault test builds from source and needs an Apple processor with SME2.1.
 
 ```sh
 python3 tools/apple-pairs/rounding.py build/followup --earlier build/initial > build/rounding.csv
@@ -132,7 +144,7 @@ VECLIB_MAXIMUM_THREADS=1 python3 tools/apple-pairs/cancellation.py build/followu
     --before build/pre-sign.dylib > build/cancellation.csv
 ```
 
-[Compact guard pages](bounds.c) check for reads and writes past an array boundary. Each case is placed once at the beginning and once at the end of writable memory. All operands have compact row strides. The caller runs on a 64 KiB stack.
+[Compact guard pages](bounds.c) check for reads and writes past an array boundary. Each case is placed once at the beginning and once at the end of writable memory. All operands have compact row strides. The packed cases copy each complete packed array into a read-only mapping next to a protected page, then reuse it for both interfaces. The caller runs on a 64 KiB stack.
 
 ```sh
 cc -std=c11 -O3 -D_DARWIN_C_SOURCE -Iinclude tools/apple-pairs/bounds.c build/followup/cob.dylib -o build/bounds
