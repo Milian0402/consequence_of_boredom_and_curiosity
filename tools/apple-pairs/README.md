@@ -137,6 +137,12 @@ cc -std=c11 -O3 -D_DARWIN_C_SOURCE -Iinclude tools/apple-pairs/bounds.c build/fo
 (cd build/followup && ../bounds)
 ```
 
+The [isolated block test](windows.py) keeps only portions of a pair of strongly related vectors. It checks the deliberately affected entry against a double-precision sum of exact FP32 products using `math.fsum`. The transpose cases also check the symmetric entry and the two corresponding diagonal entries. The command exits with an error if the requested build exceeds 0.002 in any case. For `6617064` the expected count is 234 failures out of 6,426. Use a single-threaded NumPy configuration throughout.
+
+```sh
+python3 tools/apple-pairs/windows.py build/followup >build/windows.csv
+```
+
 ## Instruction throughput
 
 Two separate microbenchmarks put the arithmetic rates in context. The first repeats four 16 × 16 FP32 outer products using registers alone or rereading two packed panels. The second runs three forms of FP32 vector multiply-add into ZA, either reusing registers or loading the left operand from a small hot buffer. Neither measures the public API or counts toward a ranking. The programs need the 16-lane streaming vector length used by the Apple kernels.

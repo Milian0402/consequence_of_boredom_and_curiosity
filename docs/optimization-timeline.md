@@ -29,12 +29,12 @@ use the git history for this file; the current recent sequence is anchored by:
 - `470f3b1` balanced sums across the accumulator tiles and tightened the cutoffs using [bounds for each reduction order](../tools/apple-pairs/chains.py). Long reductions gained checks for unusual pairs and a way to repair individual dots or a block of C. On medium rectangles, the first two tiles started packing both operands for later tiles.
 - `4f331ea` made it cheaper to reject ordinary inputs and added a [fixed-point path](../src/cob_sme_fixed.inc) with full bit checks. Approximate conversion and inferring a grid from samples alone would change the product.
 - `a30ebeb` spread packing over four row tiles, verified Gram products and added a second test for strongly aligned and sign-reversed vectors. On [179,068 cancellation probes](../tools/apple-pairs/cancellation.py), failures fell from 2,376 to zero. A check on completed partial sums alone missed cases where the signs changed within a group of 512 terms.
-- `6617064` avoided unnecessary repeat checks on columns with distinct magnitudes. Its [six additional accuracy suites](audits/2026-12-13-apple/README.md#additional-accuracy-checks-on-the-follow-up-build) cover 326,807 products. The original measurements remain tied to the earlier commit.
+- `6617064` avoided unnecessary repeat checks on columns with distinct magnitudes. Its [six additional accuracy suites](audits/2026-12-13-apple/README.md#additional-accuracy-checks-on-the-follow-up-build) cover 326,807 products. The [follow-up](audits/2026-12-13-apple/follow-up.md) led all 90 ranking shapes against the 14 rivals on each seed. The 55 confirmation sizes had informed the new implementation by that point.
 
 ### December 13, 2026 · Single-thread Apple kernels
 
 - `c674894` recorded the [measurement plan and shape lists](../tools/apple-rank/protocol.md).
-  The public set came from MaxMulSK. The other two lists stayed out of kernel selection.
+  The public set came from MaxMulSK. The other two lists stayed out of kernel selection. Three square sizes also occurred in separate development runs.
 - `675e291` and `648ecae` split packing the next B stripe over the tiles that
   multiply the current stripe. On tall products the analogous schedule
   transposes A while computing the preceding rows. For shallow products,

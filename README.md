@@ -4,15 +4,15 @@ COB multiplies two row-major FP32 matrices on one CPU thread. It computes **C = 
 
 ## How fast is it?
 
-On one thread of an **Apple M5 Max**, COB led on **all 35 [MaxMulSK benchmark shapes](https://github.com/UlasSertan/MaxMulSK/tree/7473af234eeaa79061bcc693acca77ad8a4e9c75#results)** in four independent input runs. It delivered **19.8% higher throughput** on average than the fastest of 14 rival configurations for each shape. The previous version led on 10 of 35 in the same comparison.
+On one thread of an **Apple M5 Max**, COB led **90 of 90 shapes** in each of four warm runs. The starting version led 17 in the same comparison. COB delivered **15.4% higher throughput** on average than the fastest of 14 rival configurations for each shape and **39.0% more** than the starting version.
 
-![Throughput relative to the fastest tested rival on each of 35 shapes. COB averaged 1.198×, up from 0.973×.](docs/figures/apple-single-thread.svg)
+![COB compared with the fastest rival on each of 90 shapes. Four leads were under one percent.](docs/figures/apple-single-thread-90.svg)
 
-This measures warm calls on compact, signed random FP32 matrices. Each call includes packing and writing the result. Three leads were under 3%. The chart gives each shape equal weight in a geometric mean. [Results, caveats and replay](docs/audits/2026-12-13-apple/README.md) · [Timings by shape](docs/audits/2026-12-13-apple/rank/public.csv) · [Kernel design](docs/kernels.md)
+The test times the full call on compact, signed random FP32 matrices, including packing and writing C. Each shape gets equal weight in the geometric mean. On just the [35 MaxMulSK shapes](https://github.com/UlasSertan/MaxMulSK/tree/7473af234eeaa79061bcc693acca77ad8a4e9c75#results), COB averaged 17.8% higher throughput. All 90 sizes were known during development of this build (`6617064`). Four leads were below 1%.
 
-Across all **90** shapes, COB led **82**, up from **13**. That includes [33 of 35 new sizes](docs/audits/2026-12-13-apple/rank/unseen.csv) and [14 of 20 uneven sizes](docs/audits/2026-12-13-apple/rank/edges.csv) kept out of tuning. The average lead over the best rival was 13.7% across all 90, or 10.0% on just the 55 held out. Five of eight losses were smaller than 1%.
+[Results and replay](docs/audits/2026-12-13-apple/follow-up.md) · [35 public shapes](docs/audits/2026-12-13-apple/next/public.csv) · [35 additional shapes](docs/audits/2026-12-13-apple/next/unseen.csv) · [20 uneven sizes](docs/audits/2026-12-13-apple/next/edges.csv) · [Kernel design](docs/kernels.md)
 
-On separate [inference dimensions](docs/audits/2026-12-13-apple/README.md#inference-dimensions), COB led 5 of 13 device cases and 44 of 69 server cases. Products with very few output columns exposed a gap. Additional [rounding tests](docs/audits/2026-12-13-apple/README.md#what-the-original-stress-test-missed) found errors on structured inputs in the measured build. The [subsequent fix](docs/audits/2026-12-13-apple/README.md#rounding-correction) passed all 775 rounding cases.
+All timed results met the 0.002 maximum absolute error cutoff against double precision. A [separate stress test](docs/audits/2026-12-13-apple/follow-up.md#accuracy-outside-the-ranking) found larger errors in this build when isolated parts of a long dot product nearly cancel.
 
 Results vary with the hardware and inputs. In an earlier Linux Neoverse N2 comparison, standalone COB led two of eight tested layouts and COB with sequential OpenBLAS led two more. [Earlier Apple tests](docs/audits/2026-11-25-ranking/earlier/README.md) · [Linux results](docs/audits/2026-11-25-ranking/bf16-components/README.md)
 

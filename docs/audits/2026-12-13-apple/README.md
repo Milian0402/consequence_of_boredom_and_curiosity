@@ -1,5 +1,9 @@
 # One-thread FP32 matrix multiplication on Apple M5 Max
 
+**[December 14 follow-up](follow-up.md)** · The newer build led all 90 shapes on all four seeds. This page preserves the initial results and the accuracy issues that prompted the changes.
+
+## Initial comparison
+
 On the [35 published MaxMulSK shapes](https://github.com/UlasSertan/MaxMulSK/tree/7473af234eeaa79061bcc693acca77ad8a4e9c75#results), **COB led all 35 in each of four runs**. Its geometric mean throughput was **1.198×** that of the fastest of 14 rival configurations on each shape. The previous COB led 10 of 35 on the pooled measurements and scored 0.973×. Paired directly, the new code was 1.233× as fast as the old code.
 
 These are sustained, warm measurements on one machine. The test times one complete call from ordinary row-major FP32 inputs to an overwritten FP32 output. Each call does its own packing. The results describe these workloads and these competitors. Several margins are small, and a different problem, precision or processor can change the ranking.
@@ -15,7 +19,7 @@ These are sustained, warm measurements on one machine. The test times one comple
 | [Uneven sizes](rank/edges.csv) | 20 | 0 | 14 | 1.059× | 1.876× | 1.037× |
 | **All three** | **90** | **13** | **82** | **1.137×** | **1.367×** | **1.103×** |
 
-All 90 shapes are distinct. Across the 55 kept out of tuning, COB led 47 and delivered 1.100× the throughput of the best rival per shape. Across all 90, COB beat the previous version 88 times, with both losses below 1%. It beat each of the 14 rivals on at least 85 shapes. Using one library for the whole suite, the closest challenger was upstream OpenBLAS at 1.186× in COB's favor. With one multiply per shape, COB took 1.909 seconds and the sum of the fastest rival medians was 2.105 seconds.
+All 90 shapes are distinct. Across the 55 confirmation sizes, COB led 47 and delivered 1.100× the throughput of the best rival per shape. Across all 90, COB beat the previous version 88 times, with both losses below 1%. It beat each of the 14 rivals on at least 85 shapes. Using one library for the whole suite, the closest challenger was upstream OpenBLAS at 1.186× in COB's favor. With one multiply per shape, COB took 1.909 seconds and the sum of the fastest rival medians was 2.105 seconds.
 
 The 90-shape summary gives equal weight to all shapes. Each of the four runs scored between 1.129× and 1.141×. COB led 80 shapes in every run and 82 in both pairs of runs. A ratio of median times gave 84 leads and 1.138×. The per-shape score uses the median of paired ratios throughout.
 
@@ -127,7 +131,7 @@ The largest gap was at 8,448 × 2 × 2,816. COB took 1.95 ms, down from 3.20 ms.
 
 ## Method and scope
 
-The [protocol and three lists](https://github.com/Milian0402/consequence_of_boredom_and_curiosity/tree/c674894/tools/apple-rank) predate the optimizations. Development used the public shapes. The confirmation and edge lists were withheld from tuning. The measured build is [8dd7d09](https://github.com/Milian0402/consequence_of_boredom_and_curiosity/commit/8dd7d095aba8e04664c9fd8759e6e0b525a4211d), compared with [a13b6bb](https://github.com/Milian0402/consequence_of_boredom_and_curiosity/commit/a13b6bb50545aa37afce30c903b111c7d2b24d71). The COB binaries use the standalone public function. No external BLAS or worker pool is linked into that function.
+The [protocol and three lists](https://github.com/Milian0402/consequence_of_boredom_and_curiosity/tree/c674894/tools/apple-rank) predate the optimizations. Development used the public shapes. The two confirmation lists stayed out of kernel selection. Three common squares appeared in separate development tests. Excluding them gives 44/52 leads and a 1.103× average. [Overlap checks](follow-up.md#overlap-checks) The measured build is [8dd7d09](https://github.com/Milian0402/consequence_of_boredom_and_curiosity/commit/8dd7d095aba8e04664c9fd8759e6e0b525a4211d), compared with [a13b6bb](https://github.com/Milian0402/consequence_of_boredom_and_curiosity/commit/a13b6bb50545aa37afce30c903b111c7d2b24d71). The COB binaries use the standalone public function. No external BLAS or worker pool is linked into that function.
 
 - [Apple M5 Max](checks/cpu.txt), macOS 27.2.1, Apple clang 21. The caller requests user-initiated QoS. macOS controls placement, frequency and temperature. No temperature gate or timing outlier filter was used.
 - Compact, disjoint, untransposed inputs and output, `C = A × B`, alpha one and beta zero. Signed uniform values in [−0.5, 0.5) on the ranking panels. The caller supplies the original buffers. Library initialization, generation of the inputs and verification are outside timing. Two explicit LIBXSMM entries use warmed generated code. No library may retain a packed operand.
@@ -177,6 +181,8 @@ The first five suites compare all output values. The cancellation suite compares
 The separate [95 stress products](checks/stress-next.csv) passed on all 267,950,253 output cells. The largest absolute error was below 0.001193. [Six cases with K = 500,000](checks/depths-next.csv) also passed. All [29 allocation controls](checks/fault-next.txt) and [10,420 compact guard products](checks/bounds-next.txt) passed. The [build checks](checks/tests-next.txt) include 909 Apple pipeline cases, the portable build, sanitizers, Release and Debug. The default Make build and the pinned comparison had identical object files for both the dispatcher and the SME kernels. The [standalone library](checks/dependencies-next.txt) links only to libSystem.
 
 The [fixture instructions](../../../tools/apple-pairs/README.md#rounding-and-allocation-failures) describe how to regenerate the inputs. The follow-up rounding table uses the label `v250` for `6617064`. The table of pulses also includes the starting revision (27,193 failures) and the first measured build (3,310). The [replay](verify.py) checks each stored result and pass flag against the 0.002 limit, and recomputes errors from the recorded values where available.
+
+A [later test with isolated blocks](follow-up.md#accuracy-outside-the-ranking) found 234 failures in 6,426 additional cases on this build. The six passing suites do not guarantee an absolute bound.
 
 ### Reference rates for the chip
 

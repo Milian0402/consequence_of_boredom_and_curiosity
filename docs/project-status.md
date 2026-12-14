@@ -1,6 +1,6 @@
 # Project Status
 
-Updated December 13, 2026.
+Updated December 14, 2026.
 
 ## Goal
 
@@ -8,9 +8,9 @@ The project aims to lead single-threaded CPU multiplication of row-major FP32 ma
 
 ## December measurements
 
-The [Apple M5 Max comparison](audits/2026-12-13-apple/README.md) measures the public one-shot call on the 35 shapes published by MaxMulSK. COB led 35 of 35, compared with 10 of 35 for the previous version. The geometric mean throughput rose 23.3% over that version and reached 1.198× the fastest tested rival per shape.
+In the [Apple M5 Max follow-up](audits/2026-12-13-apple/follow-up.md), `6617064` led all 90 shapes across four warm runs. In the same comparison the starting version (`a13b6bb`) led 17. The adjusted kernels reached 1.154× the best rival per shape and 1.390× the starting version. Four margins were below 1%. All the dimensions were known after the [initial comparison](audits/2026-12-13-apple/README.md).
 
-The [new kernels](kernels.md) overlap packing with multiplication on the same thread. Large products can use two levels of Strassen. They use more workspace at 9,344 square. Input checks can select slower, more accurate accumulation for long or biased reductions. The new build passed all 95 [stress cases](audits/2026-12-13-apple/checks/stress.csv). The earlier build exceeded the absolute error limit on 63.
+The [kernels](kernels.md) overlap packing with multiplication on the same thread. Large products can use two levels of Strassen at the cost of more workspace at 9,344 square. Input checks can switch to more accurate accumulation for long or biased reductions. The measured build passed all 95 [stress cases](audits/2026-12-13-apple/checks/stress-next.csv). It exceeded the absolute error threshold on 234 of 6,426 [partial cancellations](audits/2026-12-13-apple/follow-up.md#accuracy-outside-the-ranking).
 
 ## November measurements
 

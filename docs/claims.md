@@ -5,7 +5,7 @@ evidence needed to re-audit it.
 
 ## Current Claim Status
 
-On one Apple M5 Max, the standalone library led all 35 public shapes in each of four warm single-thread runs. The geometric mean was 1.198× the best of 14 measured rival configurations per shape. These results include Accelerate. The public shapes were used during development. Three winning margins were below 3%. [Comparison, controls and reproducible evidence](audits/2026-12-13-apple/README.md)
+On one Apple M5 Max, standalone `6617064` led 90 of 90 shapes in each of four warm single-thread runs. The geometric mean was 1.154× the best of 14 measured rival configurations per shape, including Accelerate. The ranking uses compact FP32 matrices with entries in [−0.5, 0.5). All 90 sizes were known during development. Four margins were below 1%. Tests on other inputs found absolute errors above 0.002. [Measured scope, accuracy and replay](audits/2026-12-13-apple/follow-up.md)
 
 The checked INT8 results apply to FP32 inputs that pass the integer range and exactness checks. The fresh 3584-square case beat the fastest tested ordinary FP32 method on Intel and Arm. Dedicated integer and binary methods are compared separately. [Results, eligibility and fallback timings](audits/2026-11-26-certified-inputs/README.md)
 
