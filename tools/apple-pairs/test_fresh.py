@@ -37,10 +37,14 @@ class RevisionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
             item = dict(revisions=["cob " + "1" * 40], earlier=["cob " + fresh.PREVIOUS],
-                        sources=fresh.sources())
+                        sources=fresh.sources(), before="1" * 64, after="2" * 64)
             pin = folder / "fresh.json"
             pin.write_text(json.dumps(item))
             self.assertEqual(fresh.prepare(folder), "1" * 40)
+            with self.assertRaisesRegex(ValueError, "different COB"):
+                fresh.distinct(dict(item, after=item["before"]))
+            with self.assertRaisesRegex(ValueError, "need a new revision"):
+                fresh.distinct(dict(item, revisions=item["earlier"]))
             item["sources"]["bench.cpp"] = "different"
             pin.write_text(json.dumps(item))
             with self.assertRaisesRegex(ValueError, "different scoring"):

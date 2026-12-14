@@ -64,6 +64,16 @@ def sources():
     return {f.name: digest(f) for f in files}
 
 
+def distinct(pin):
+    require(f"cob {PREVIOUS}" in pin["earlier"], "wrong previous revision")
+    current, = [line.split()[1] for line in pin["revisions"] if line.startswith("cob ")]
+    require(re.fullmatch(r"[a-f0-9]{40}", current) and current != PREVIOUS, "need a new revision")
+    a, b = pin["before"], pin["after"]
+    require(all(re.fullmatch(r"[a-f0-9]{64}", s) for s in (a, b)) and a != b,
+            "need different COB libraries")
+    return current
+
+
 def prepare(folder, build=None, previous=None):
     info = folder / "fresh.json"
     if build:
@@ -72,7 +82,9 @@ def prepare(folder, build=None, previous=None):
         require(f"cob {PREVIOUS}" in before, "wrong previous build")
         require(digest(build / "bench") == digest(previous / "bench"), "different benchmarks")
         pin = dict(sources=sources(), new=manifest(build), previous=manifest(previous),
-                   revisions=revisions, earlier=before)
+                   revisions=revisions, earlier=before, before=digest(previous / COB),
+                   after=digest(build / COB))
+        distinct(pin)
         folder.mkdir(exist_ok=True)
         if not info.exists():
             require(not any(folder.iterdir()), "unexpected files")
@@ -80,10 +92,7 @@ def prepare(folder, build=None, previous=None):
         require(pin == json.loads(info.read_text()), "build changed")
     pin = json.loads(info.read_text())
     require(pin["sources"] == sources(), "different scoring source")
-    require(f"cob {PREVIOUS}" in pin["earlier"], "wrong previous revision")
-    current, = [line.split()[1] for line in pin["revisions"] if line.startswith("cob ")]
-    require(current != PREVIOUS, "need a new revision")
-    return current
+    return distinct(pin)
 
 
 def run(folder, build, previous, panel, table):
@@ -94,6 +103,8 @@ def run(folder, build, previous, panel, table):
         verify(previous)
     revision = prepare(folder, build, previous)
     print("Drawing dimensions from", revision)
+    all_cases = [tuple(row.split()[1:]) for name in WORK for row in draws(name, revision)]
+    require(len(all_cases) == len(set(all_cases)) == 128, "repeated confirmation case")
     for name in [panel] if panel else WORK:
         cases = draws(name, revision)
         if build:

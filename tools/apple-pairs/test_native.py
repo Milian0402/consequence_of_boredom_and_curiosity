@@ -28,7 +28,8 @@ class NativeTest(unittest.TestCase):
             folder = Path(work)
             score = unit.reader(folder)
             pin = {"sources": {p.name: native.digest(p) for p in native.SOURCES},
-                   "earlier": ["cob " + native.PREVIOUS]}
+                   "earlier": ["cob " + native.PREVIOUS], "revisions": ["cob " + "2" * 40],
+                   "before": "1" * 64, "after": "2" * 64}
             (folder / "native.json").write_text(json.dumps(pin))
             methods = ("cob", "base", *native.PEERS)
             count = len(methods)

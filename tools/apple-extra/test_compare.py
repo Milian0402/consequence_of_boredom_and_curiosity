@@ -6,6 +6,7 @@ import io
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import compare
@@ -48,7 +49,7 @@ class CompareTest(unittest.TestCase):
                               ratio, ratio, .95, ratio])
 
     def test_primary_anchors_and_repeats(self):
-        with contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(compare, "check_measurements"), contextlib.redirect_stdout(io.StringIO()):
             rows = list(csv.DictReader(io.StringIO(compare.report(self.root))))
         self.assertEqual(len(rows), 90)
         self.assertEqual([rows[0][q] for q in ("best", "rivals", "speed")], ["mm", "30", "1.02"])
@@ -59,6 +60,18 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(rows[0]["repeat_folder"], "extra")
         self.assertEqual(rows[0]["repeat_speed"], "0.98")
         self.assertEqual(rows[0]["worst_seed"], "0.95")
+
+    def test_verify_timings_before_combining(self):
+        with patch.object(compare.extra.balanced, "replay", return_value=[dict(name="stale")]):
+            with self.assertRaisesRegex(ValueError, "summary differs"):
+                compare.report(self.root)
+
+    def test_check_published_precision(self):
+        path = self.root / "sample.csv"
+        path.write_text("method,speed\nmp,1.12345679\n")
+        compare.check_table(path, [dict(method="mp", speed=1.1234567893)])
+        with self.assertRaisesRegex(ValueError, "summary differs"):
+            compare.check_table(path, [dict(method="mp", speed=1.123456781)])
 
     def test_refuse_changed_build(self):
         (self.root / "next/binaries.sha256").write_text("different")

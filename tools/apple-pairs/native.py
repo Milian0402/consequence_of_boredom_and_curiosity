@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 import balanced
-from fresh import PREVIOUS
+from fresh import PREVIOUS, distinct
 from pairs import COB, PUBLIC, RIVALS, digest, manifest, require, verify
 import unit
 
@@ -56,8 +56,10 @@ def collect(folder, tmp, score, build, previous):
                     "-o", "bench"], cwd=tmp, check=True)
     pin = dict(sources={p.name: digest(p) for p in SOURCES}, new=manifest(build),
                previous=manifest(previous), earlier=earlier,
+               before=digest(previous / COB), after=digest(build / COB),
                revisions=(build / "revisions.txt").read_text().splitlines(),
                executable=digest(tmp / "bench"), source=digest(program))
+    distinct(pin)
     file = folder / "native.json"
     if not folder.exists():
         folder.mkdir()
@@ -73,7 +75,7 @@ def collect(folder, tmp, score, build, previous):
 def report(folder, tmp, score, table):
     pin = json.loads((folder / "native.json").read_text())
     require(pin["sources"] == {p.name: digest(p) for p in SOURCES}, "different sources")
-    require(f"cob {PREVIOUS}" in pin["earlier"], "wrong previous build")
+    distinct(pin)
     score.PEERS, score.SEEDS = PEERS, SEEDS
     score.METHODS = ("cob", "base", *PEERS)
     score.ROUNDS = len(score.METHODS)

@@ -82,7 +82,7 @@ python3 tools/apple-extra/extra.py build/variants --variants
 
 ## Comparing all four fields
 
-First replay the raw files in each field to verify its summary. The [combined report](compare.py) takes four folders named `next` (the primary field), `extra`, `variants` and `legacy`. It checks that all four used the same primary binaries. It combines only ratios measured against COB within the same process, shape, seed and round. It never divides times from different runs.
+The [combined report](compare.py) replays each raw file and checks each summary before combining four fields. It takes four folders named `next` (the primary field), `extra`, `variants` and `legacy`. It checks that all four used the same primary binaries. It combines only ratios measured against COB within the same process, shape, seed and round. It never divides times from different runs.
 
 ```sh
 python3 tools/apple-extra/compare.py ARCHIVE --table ARCHIVE/field.csv

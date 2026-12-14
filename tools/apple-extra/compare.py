@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare the paired speed ratios in the four verified Apple result folders."""
 import argparse
+import contextlib
 import csv
 import hashlib
 import io
@@ -8,6 +9,8 @@ import json
 import math
 from pathlib import Path
 from statistics import geometric_mean
+
+import extra
 
 
 PRIMARY = "maxmul mp apple eigen fixed elastic openblas ulm blis brew xsmm cached mpcol vdsp"
@@ -31,6 +34,31 @@ def sources(root):
         data = json.loads((root / name / "sources.json").read_text())
         require(build == data["primary"]["build"], f"different build in {name}")
         require(data["variants"] == (name == "variants"), f"unexpected variant in {name}")
+
+
+def check_table(path, rows):
+    # Reconstruct the exact CSV using the same precision as both scorers.
+    output = io.StringIO()
+    writer = csv.DictWriter(output, list(rows[0]), lineterminator="\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({k: f"{v:.9g}" if isinstance(v, float) else v for k, v in row.items()})
+    require(path.read_text() == output.getvalue(), f"summary differs from raw timings in {path}")
+
+
+def check_measurements(root):
+    # Reject stale tables even when their reported best method is consistent
+    # with the rest of the table. Both scorers also check preflight eligibility.
+    with contextlib.redirect_stdout(io.StringIO()):
+        for name in ("public", "unseen", "edges"):
+            cases = (extra.source(name) / f"{name}.txt").read_text().splitlines()
+            rows = extra.balanced.replay(name, root / "next", cases, (2309, 4218, 6637, 8716),
+                                         ("cob", "base", *PRIMARY.split()), 4_000_000_000, False)
+            check_table(root / "next" / f"{name}.csv", rows)
+            for folder in ("extra", "variants"):
+                rows = extra.replay(name, root / folder, variants=folder == "variants")
+                check_table(root / folder / f"{name}.csv", rows)
+        check_table(root / "legacy/legacy.csv", extra.replay("legacy", root / "legacy"))
 
 
 def load(path, peers, seeds):
@@ -93,6 +121,7 @@ def summary(name, rows):
 
 def report(root):
     sources(root)
+    check_measurements(root)
     rows = []
     print("               one per rival    all repeats   old repeats   worst seed")
     for p in ("public", "unseen", "edges"):

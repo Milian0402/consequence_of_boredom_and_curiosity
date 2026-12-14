@@ -138,6 +138,7 @@ if __name__ == "__main__":
             cases = args.list.read_text().splitlines()
             modes = [args.mode] if args.mode else list(MODES)
             pin = dict(sources=sources(), before=digest(a), after=digest(b), cases=cases, modes=modes)
+            require(pin["before"] != pin["after"], "need different COB libraries")
             if not folder.exists():
                 folder.mkdir()
                 header.write_text(json.dumps(pin, indent=2, sort_keys=True) + "\n")
@@ -145,6 +146,7 @@ if __name__ == "__main__":
             measure(tmp, folder, modes, cases, a, b)
             require(digest(a) == pin["before"] and digest(b) == pin["after"], "libraries changed")
         pin = json.loads(header.read_text())
+        require(pin["before"] != pin["after"], "need different COB libraries")
         require(pin["sources"] == sources(), "comparison sources changed")
         require(pin["modes"] and set(pin["modes"]) <= set(MODES), "unknown modes")
         require(not args.mode or args.mode in pin["modes"], "requested mode was never run")
