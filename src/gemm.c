@@ -4220,7 +4220,9 @@ extern int cob_sgemm_sme_one_column(int m, int k, const float* a, int lda,
    cosines to avoid square roots. Highly aligned inputs can round in the
    same direction repeatedly, even in a classical product. This is a risk
    estimate, not a forward-error bound. */
-enum cob_dot_pattern { COB_DOTS_MIXED, COB_DOTS_COHERENT, COB_DOTS_PARALLEL, COB_DOTS_SPARSE };
+enum cob_dot_pattern {
+    COB_DOTS_MIXED, COB_DOTS_COHERENT, COB_DOTS_PARALLEL, COB_DOTS_SPARSE, COB_DOTS_LINES
+};
 
 /* On small vector products specializing the fixed sampling dimensions
    saves a substantial part of the call. */
@@ -4486,6 +4488,7 @@ const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const f
             return fmt.group == 4 ? "sme_int8_candidate" : "sme_int16_candidate";
         if (pattern == COB_DOTS_PARALLEL && cob_sme_maybe_gram(m, n, k, a, k, b, n))
             return "sme_gram_candidate";
+        if (pattern == COB_DOTS_LINES) return "sme_line_candidate";
         if (pattern == COB_DOTS_PARALLEL) return "sme_wide_guard";
         if (pattern == COB_DOTS_SPARSE) return "sme_sparse_guard";
         if (pattern == COB_DOTS_COHERENT && (k > 512 || m <= 16 || n == 1))
@@ -4709,6 +4712,11 @@ void cob_sgemm_rowmajor_base(
         if (pattern == COB_DOTS_PARALLEL && cob_sme_maybe_gram(m, n, k, a, lda, b, ldb) &&
             cob_sme_gram_product(m, k, a, lda, b, ldb, c, ldc))
             return;
+        if (pattern == COB_DOTS_LINES) {
+            if (!cob_sme_treat_lines(m, n, k, a, lda, b, ldb, c, ldc))
+                cob_sme_coherent_product(m, n, k, a, lda, b, ldb, c, ldc, COB_DOTS_PARALLEL);
+            return;
+        }
         if (cob_sme_coherent_product(m, n, k, a, lda, b, ldb, c, ldc, pattern)) return;
         /* On small outputs a single high-magnitude pair can dominate
            the error even at moderate depth. */

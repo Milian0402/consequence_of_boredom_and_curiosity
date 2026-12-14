@@ -279,3 +279,29 @@ cob_sme_column_signs(const float *b, size_t ldb, size_t n, uint64_t *out)
     }
     return 1;
 }
+
+/* Match the 16-bit row key in cob_sme_signs.inc. Write a whole
+   vector of keys even for the final partial group. The caller
+   allocates a multiple of 16 keys and reads only the valid ones. */
+__attribute__((visibility("hidden"))) __arm_locally_streaming int
+cob_sme_window_signs(const float *b, size_t ldb, size_t n, uint32_t *out)
+{
+    if (svcntsw() != 16) return 0;
+    const svbool_t all = svptrue_b32();
+    for (size_t j = 0; j < n; j += 16) {
+        const svbool_t active = svwhilelt_b32_u64(j, n);
+        svuint32_t x = svdup_u32(0), y = x, z = x, t = x;
+#pragma clang loop unroll(full)
+        for (size_t k = 0; k < 4; k++) {
+            const float *row = b + j + 4 * k * ldb;
+            x = svsri_n_u32(svreinterpret_u32_f32(svld1_f32(active, row)), x, 1);
+            y = svsri_n_u32(svreinterpret_u32_f32(svld1_f32(active, row + ldb)), y, 1);
+            z = svsri_n_u32(svreinterpret_u32_f32(svld1_f32(active, row + 2 * ldb)), z, 1);
+            t = svsri_n_u32(svreinterpret_u32_f32(svld1_f32(active, row + 3 * ldb)), t, 1);
+        }
+        svuint32_t lo = svsri_n_u32(y, x, 4), hi = svsri_n_u32(t, z, 4);
+        svuint32_t bits = svsri_n_u32(hi, lo, 8);
+        svst1_u32(all, out + j, svlsr_n_u32_x(all, bits, 16));
+    }
+    return 1;
+}

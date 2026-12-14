@@ -436,14 +436,19 @@ static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const flo
     if (result == COB_DOTS_PARALLEL || result == COB_DOTS_SPARSE) return result;
     const int left = (m <= 2 && n > 1) || (size_t)n > 2 * (size_t)m;
     enum cob_sme_run x = left ? cob_sme_row_run(a, lda, m, k) : cob_sme_column_run(b, ldb, n, k);
-    if (k >= 512 && m >= 5 && n >= 16 && result == COB_DOTS_MIXED &&
+    if ((k >= COB_WINDOW_MIN || (k >= 512 && m >= 5 && n >= 16 && result == COB_DOTS_MIXED)) &&
         cob_sign_pairs(m, n, k, a, lda, b, ldb))
         return COB_DOTS_PARALLEL;
     if (!x && result == COB_DOTS_MIXED) return result;
     if (x == COB_RUN_LOW_VARIATION && result == COB_DOTS_COHERENT) return COB_DOTS_PARALLEL;
     enum cob_sme_run y = left ? cob_sme_column_run(b, ldb, n, k) : cob_sme_row_run(a, lda, m, k);
     if (!y && result == COB_DOTS_MIXED) return result;
-    if (x == COB_RUN_LOW_VARIATION || y == COB_RUN_LOW_VARIATION) return COB_DOTS_PARALLEL;
+    if (x == COB_RUN_LOW_VARIATION || y == COB_RUN_LOW_VARIATION) {
+        if (result == COB_DOTS_MIXED && m >= 128 && n >= 128 && k >= 1024 && m <= 65536 &&
+            n <= 65536 && k <= 65536)
+            return COB_DOTS_LINES;
+        return COB_DOTS_PARALLEL;
+    }
     if (k >= COB_SIGN_DEPTH && cob_sme_cycle(m, n, a, lda, b, ldb)) return COB_DOTS_PARALLEL;
     return COB_DOTS_COHERENT;
 }
@@ -484,6 +489,7 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
         if (!sysctlbyname("hw.optional.arm.FEAT_SME_F64F64", &f64, &size, NULL, 0) && f64 &&
             cob_sgemm_sme_wide(m, n, k, a, lda, b, ldb, c, ldc, 0))
             return 1;
+        return cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);
     } else if (k <= 8192 && m > 16 && n > 1) {
         if (k <= 512) return 0;
         return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc, 512) ||
@@ -492,7 +498,7 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
 
     /* Keep short products inside one streaming region. Reuse the
        packed operands and reduce the group length at greater depths. */
-    if (!widen && m >= 16 && n >= 64 && k > 8192 && k <= 65536) {
+    if (m >= 16 && n >= 64 && k > 8192 && k <= 65536) {
         const int slab = k <= 24576 ? 256 : (k <= 32768 ? 192 : 64);
         if (cob_sgemm_sme_wide(m, n, k, a, lda, b, ldb, c, ldc, slab)) return 1;
     }
@@ -500,9 +506,7 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
     const int mc = cob_min_i32(m, 512), nc = cob_min_i32(n, 1024);
     /* The one-column kernel already reduces multiple independent sums. */
     int kc = 512;
-    if (widen)
-        kc = 8;
-    else if (cob_sme_dot_column(n))
+    if (cob_sme_dot_column(n))
         kc = 1024;
     else if (n == 1)
         kc = 64;
@@ -635,7 +639,8 @@ static int cob_sme_fixed_candidate(int m, int n, int k, const float *a, int lda,
                                    int ldb, enum cob_dot_pattern pattern, cob_sme_fixed_format *out)
 {
     if (m < 128 || n < 128 || k < 128 || k > 65536) return 0;
-    const int widen = pattern == COB_DOTS_PARALLEL || pattern == COB_DOTS_SPARSE;
+    const int widen =
+        pattern == COB_DOTS_PARALLEL || pattern == COB_DOTS_SPARSE || pattern == COB_DOTS_LINES;
     /* Full verification and packing need enough work to pay for
        themselves. For ordinary products only try the four-way
        path, when the harmonic mean of M and N reaches 768. */
@@ -678,7 +683,7 @@ static int cob_sme_gram_product(int rows, int k, const float *a, int lda, const 
     const int half = rows / 2;
     if (cob_sme_row_run(a, lda, count, k) != COB_RUN_NONE ||
         (k >= 1024 && cob_sme_cycle(count, 0, a, lda, b, ldb)) ||
-        (k >= 4096 && cob_sign_gram(count, k, a, lda)) ||
+        (k >= COB_WINDOW_MIN && cob_sign_gram(count, k, a, lda)) ||
         cob_sme_sample_pattern(half, half, k, a, lda, b + (rows - half), ldb) != COB_DOTS_MIXED) {
         int f64 = 0;
         size_t size = sizeof(f64);
@@ -700,4 +705,112 @@ static int cob_sme_gram_product(int rows, int k, const float *a, int lda, const 
     }
     free(sums);
     return ok;
+}
+
+/* A short run of equal or nearly equal values can occur by chance,
+   especially when a large input has only a few thousand possible
+   magnitudes. If the dot and sign checks passed, save the individual
+   rows and columns which raised the run flag. Recompute all their
+   outputs with wide arithmetic. Dense flags keep the full wide path. */
+enum { COB_SME_SUSPECTS = 256 };
+typedef struct {
+    int nr, nc;
+    int rows[COB_SME_SUSPECTS];
+    int cols[COB_SME_SUSPECTS];
+} cob_sme_suspects;
+
+/* A second, unflagged reduction can have a zero prefix followed by
+   a periodic or consistently signed stretch. Check inside the row
+   or column as well. At K >= 1024 the last 3/4 contains a complete
+   sign probe and the 512-term search for a repeated pair. */
+static int cob_sme_suspect_row(const float *a, int lda, int k)
+{
+    const float *mid = a + k / 4;
+    return cob_sme_row_run(a, lda, 1, k) != COB_RUN_NONE ||
+           cob_sme_row_run(mid, lda, 1, COB_SIGN_MIN) != COB_RUN_NONE ||
+           cob_sme_cycle(1, 0, mid, lda, NULL, 0);
+}
+
+static int cob_sme_suspect_cols(const float *b, int ldb, int width, int k)
+{
+    const float *mid = b + (size_t)(k / 4) * ldb;
+    return cob_sme_column_run(b, ldb, width, k) != COB_RUN_NONE ||
+           cob_sme_column_run(mid, ldb, width, COB_SIGN_MIN) != COB_RUN_NONE ||
+           cob_sme_cycle(0, width, NULL, 0, mid, ldb);
+}
+
+static int cob_sme_find_lines(cob_sme_suspects *lines, int m, int n, int k, const float *a, int lda,
+                              const float *b, int ldb)
+{
+    lines->nr = lines->nc = 0;
+    for (int i = 0; i < m; i++) {
+        if (cob_sme_suspect_row(a + (size_t)i * lda, lda, k)) {
+            if (lines->nr >= COB_SME_SUSPECTS || lines->nr >= m / 32) return 0;
+            lines->rows[lines->nr++] = i;
+        }
+    }
+    for (int j = 0; j < n; j += 4) {
+        int w = cob_min_i32(4, n - j);
+        if (!cob_sme_suspect_cols(b + j, ldb, w, k)) continue;
+        for (int p = j; p < j + w; ++p) {
+            if (cob_sme_suspect_cols(b + p, ldb, 1, k)) {
+                if (lines->nc >= COB_SME_SUSPECTS || lines->nc >= n / 32) return 0;
+                lines->cols[lines->nc++] = p;
+            }
+        }
+    }
+    return lines->nr && lines->nc;
+}
+
+static int cob_sme_treat_lines(int m, int n, int k, const float *a, int lda, const float *b,
+                               int ldb, float *c, int ldc)
+{
+    cob_sme_suspects lines;
+    if (!cob_sme_find_lines(&lines, m, n, k, a, lda, b, ldb)) return 0;
+    const size_t nr = lines.nr, nc = lines.nc;
+    /* Limit each gather to a total of 32 MiB for input and output,
+       even at the largest eligible dimensions. */
+    const size_t cap = (32u * 1024 * 1024) / sizeof(float);
+    const size_t space_a = nr * ((size_t)k + n), space_b = nc * ((size_t)k + m);
+    const size_t space = space_a > space_b ? space_a : space_b;
+    const size_t bytes = (space > cap ? cap : space) * sizeof(float);
+    float *work = cob_aligned_alloc(128, bytes);
+    if (!work) return 0;
+
+    /* Strassen's sums can propagate the exceptional inputs to a
+       different quadrant, outside the rows and columns repaired below. */
+    if (!cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc, 1024)) {
+        free(work);
+        return 0;
+    }
+    cob_sme_check_large(m, n, k, a, lda, b, ldb, c, ldc);
+
+    /* Compact the affected lines into two small products, sharing
+       the original unflagged operand and a temporary result. */
+    const size_t max_rows = cap / ((size_t)k + n);
+    for (size_t row = 0; row < nr; row += max_rows) {
+        const size_t h = nr - row < max_rows ? nr - row : max_rows;
+        float *tmp = work + h * k;
+        for (size_t t = 0; t < h; ++t)
+            memcpy(work + t * k, a + (size_t)lines.rows[row + t] * lda, k * sizeof(float));
+        cob_sme_coherent_product((int)h, n, k, work, k, b, ldb, tmp, n, COB_DOTS_PARALLEL);
+        for (size_t t = 0; t < h; ++t)
+            memcpy(c + (size_t)lines.rows[row + t] * ldc, tmp + t * n, n * sizeof(float));
+    }
+
+    const size_t max_cols = cap / ((size_t)k + m);
+    for (size_t col = 0; col < nc; col += max_cols) {
+        const size_t w = nc - col < max_cols ? nc - col : max_cols;
+        float *tmp = work + w * k;
+        for (int p = 0; p < k; ++p)
+            for (size_t t = 0; t < w; ++t)
+                work[p * w + t] = b[(size_t)p * ldb + lines.cols[col + t]];
+        cob_sme_coherent_product(m, (int)w, k, a, lda, work, (int)w, tmp, (int)w,
+                                 COB_DOTS_PARALLEL);
+        for (int i = 0; i < m; ++i)
+            for (size_t t = 0; t < w; ++t)
+                c[(size_t)i * ldc + lines.cols[col + t]] = tmp[i * w + t];
+    }
+    free(work);
+    return 1;
 }

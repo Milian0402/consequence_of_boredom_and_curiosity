@@ -20,6 +20,7 @@ extern int cob_sme_gram(size_t, size_t, const float *, size_t, const float *, si
                         size_t, double *);
 
 extern int cob_sme_column_signs(const float *, size_t, size_t, uint64_t *);
+extern int cob_sme_window_signs(const float *, size_t, size_t, uint32_t *);
 
 enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC, NEAR_ONE, SEPARATE, SWAPPED, BANDS,
                SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN, BIASED, HALFWAY };
@@ -344,7 +345,9 @@ static int check_signs(size_t n)
     size_t stride = n + 3, padded = (n + 15) / 16 * 16;
     float *b = matrix(48 * stride);
     uint64_t *bits = malloc((padded + 2) * sizeof(*bits));
-    if (!bits) exit(EXIT_FAILURE);
+    uint32_t *keys = malloc((padded + 2) * sizeof(*keys));
+    if (!bits || !keys) exit(EXIT_FAILURE);
+    memset(keys, 0xff, (padded + 2) * sizeof(*keys));
     memset(bits, 0xff, (padded + 2) * sizeof(*bits));
     uint32_t seed = 41;
     for (size_t p = 0; p < 48; ++p) {
@@ -354,15 +357,21 @@ static int check_signs(size_t n)
             b[p * stride + j] = seed >> 31 ? -x : x;
         }
     }
-    int ok = cob_sme_column_signs(b, stride, n, bits + 1);
+    int ok = cob_sme_column_signs(b, stride, n, bits + 1) &&
+             cob_sme_window_signs(b, stride, n, keys + 1);
     for (size_t j = 0; j < padded; ++j) {
         uint64_t expected = 0;
         for (size_t p = 0; j < n && p < 48; ++p) {
             if (signbit(b[p * stride + j]))
                 expected |= UINT64_C(1) << ((p % 4) * 12 + p / 4);
         }
-        if (bits[j + 1] != expected) ok = 0;
+        uint32_t key = 0;
+        for (size_t p = 0; j < n && p < 16; ++p)
+            if (signbit(b[p * stride + j])) key |= 1u << ((p % 4) * 4 + p / 4);
+        if (bits[j + 1] != expected || keys[j + 1] != key) ok = 0;
     }
+    if (keys[0] != UINT32_MAX || keys[padded + 1] != UINT32_MAX) ok = 0;
+    free(keys);
     if (bits[0] != UINT64_MAX || bits[padded + 1] != UINT64_MAX || !intact(b, 48 * stride)) ok = 0;
     if (!ok) fprintf(stderr, "Sign mismatch at width %zu\n", n);
     free(b - guard);
@@ -515,6 +524,109 @@ static int check_fixed(int m, int n, int k, int group, int pad)
     return ok;
 }
 
+/* A short stretch of repeated values in each input can be confined to
+   one row and one column. Check the effect on other, unflagged lines
+   too, including a different quadrant in a Strassen-sized product. */
+static float line_random(uint32_t *state)
+{
+    *state = *state * 1664525u + 1013904223u;
+    return (float)(*state >> 8) * 0x1p-24f - .5f;
+}
+
+static int check_lines(int n, int k, int which)
+{
+    const int lda = k + 1, ldb = n + 3, ldc = n + 5;
+    float *a = matrix(n * lda), *b = matrix(k * ldb), *c = matrix(n * ldc);
+    uint32_t state = 772733;
+    for (int i = 0; i < n; ++i)
+        for (int p = 0; p < k; ++p) a[i * lda + p] = line_random(&state);
+    for (int p = 0; p < k; ++p)
+        for (int j = 0; j < n; ++j) b[p * ldb + j] = line_random(&state);
+    const int h = which == 0 ? n / 2 : 1;
+    for (int p = 0; p < k; ++p) {
+        if (which == 0) {
+            a[p] = 0.f;
+            a[h * lda + p] = b[p * ldb + h] = 1.f;
+            b[p * ldb] = p >= 64 && p < h ? (p - 63) * 0x1p-26f : 0.f;
+        } else if (which == 1 || which == 3) {
+            /* The largest dot is outside the two nearly constant lines.
+               With the sign reversal even that dot looks small. */
+            a[p] = b[p * ldb] = .01f;
+            const float xs[4] = {.25f, .5f, 1.f, .125f};
+            float x = xs[p & 3];
+            a[lda + p] = p < 32 ? 0.f : x;
+            b[p * ldb + 1] = p < 32 ? 0.f : (which == 3 && p >= k / 2 ? -x : x - 0x1p-17f / x);
+            if (which == 3) {
+                for (int i = 2; i < n; ++i)
+                    a[i * lda + p] = p >= 32 && p < k / 2 ? (p - 31) / 65536.f : 0.f;
+                for (int j = 2; j < n; ++j)
+                    b[p * ldb + j] = p >= k / 2 ? (p - k / 2 + 1) / 65536.f : 0.f;
+            }
+        } else {
+            a[p] = 1.f;
+            b[p * ldb] = p % 8 < 6 ? 1.f - 0x1p-24f : 1.f;
+        }
+    }
+    cob_sgemm_rowmajor(n, n, k, a, lda, b, ldb, c, ldc);
+    int ok = intact(a, n * lda) && intact(b, k * ldb) && intact(c, n * ldc);
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < n; ++j) {
+            if (!isfinite(c[i * ldc + j])) ok = 0;
+            if (i != 0 && i != h && j != 0 && j != h) continue;
+            if (i > 3 && j > 3 && (i != h || j != h)) continue;
+            double dot = 0.;
+            for (int p = 0; p < k; ++p) dot += (double)a[i * lda + p] * b[p * ldb + j];
+            if (!(fabs(dot - c[i * ldc + j]) <= .002)) {
+                if (ok)
+                    fprintf(stderr, "Line check %d at %d,%d got %.9g expected %.12g\n", which, i, j,
+                            c[i * ldc + j], dot);
+                ok = 0;
+            }
+        }
+        for (int j = n; j < ldc; ++j)
+            if (!isnan(c[i * ldc + j])) ok = 0;
+    }
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
+/* Place opposite runs entirely in the second half of a vector. The
+   surrounding products do not share the same sign pattern. */
+static int check_windows(int gram)
+{
+    enum { k = 8192, width = 128 };
+    const int m = gram ? width : 33, n = gram ? width : 131;
+    const int lda = k + 1, ldb = n + 1, ldc = n + 3;
+    float *a = matrix(m * lda), *b = matrix(k * ldb), *c = matrix(m * ldc);
+    uint32_t state = 539221;
+    for (int i = 0; i < m; ++i)
+        for (int p = 0; p < k; ++p) a[i * lda + p] = line_random(&state);
+    for (int p = 0; p < k; ++p) {
+        const int run = gram ? 256 : 512;
+        const float x = .5f + .5f * (line_random(&state) + .5f);
+        const float sign = line_random(&state) < 0.f ? -1.f : 1.f;
+        const float y = ((p & run ? -.5f : .5f) - run * 0x1p-27f) / x;
+        a[lda + p] = p < k / 2 ? 0.f : sign * x;
+        const float rhs = p < k / 2 ? 0.f : sign * y;
+        if (gram) a[2 * lda + p] = rhs;
+        for (int j = 0; j < n; ++j)
+            b[p * ldb + j] = gram ? a[j * lda + p] : (j == 2 ? rhs : line_random(&state));
+    }
+    cob_sgemm_rowmajor(m, n, k, a, lda, b, ldb, c, ldc);
+    double expected = 0.;
+    for (int p = 0; p < k; ++p) expected += (double)a[lda + p] * b[p * ldb + 2];
+    int ok = intact(a, m * lda) && intact(b, k * ldb) && intact(c, m * ldc) &&
+             fabs(c[ldc + 2] - expected) <= .002 && (!gram || c[ldc + 2] == c[2 * ldc + 1]);
+    if (!ok)
+        fprintf(stderr, "Window check %d got %.9g expected %.12g\n", gram, c[ldc + 2], expected);
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
 int main(void)
 {
     int sme = 0;
@@ -527,6 +639,10 @@ int main(void)
     const size_t sign_cases = sizeof(widths) / sizeof(*widths);
     for (size_t i = 0; i < sign_cases; ++i)
         if (!check_signs(widths[i])) return EXIT_FAILURE;
+    if (!check_lines(2560, 2560, 0) || !check_lines(128, 1536, 1) ||
+        !check_lines(128, 65536, 2) || !check_lines(128, 1536, 3) ||
+        !check_windows(0) || !check_windows(1))
+        return EXIT_FAILURE;
     if (!check_gram(131, 1031, GRAM_MIXED) || !check_gram(257, 513, GRAM_BIASED) ||
         !check_gram(131, 1031, GRAM_NEAR) || !check_gram(128, 2432, GRAM_LATE) ||
         !check_gram(128, 8192, GRAM_WITHIN))
@@ -743,6 +859,6 @@ int main(void)
         !check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 82 + fixed + sign_cases);
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 88 + fixed + sign_cases);
     return EXIT_SUCCESS;
 }

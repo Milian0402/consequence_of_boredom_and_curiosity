@@ -21,7 +21,10 @@ typedef struct {
     uint16_t chain[COB_SIGN_BANDS];
 } cob_sign_row;
 typedef struct {
-    uint64_t codes[COB_SIGN_COLS];
+    union {
+        uint64_t codes[COB_SIGN_COLS];
+        uint32_t short_codes[COB_SIGN_COLS];
+    };
     uint16_t head[COB_SIGN_BANDS][COB_SIGN_GROUPS];
     cob_sign_row rows[];
 } cob_sign_index;
@@ -136,6 +139,169 @@ static inline int cob_sign_strong(size_t m, size_t n, size_t k, const float *a, 
     return vmaxvq_f32(largest) * mx >= limit * limit;
 }
 
+/* Build a short exact key for each line. Only matching keys read the
+   rest of a window. Normalize opposite signs to the same bucket. */
+extern int cob_sme_window_signs(const float *b, size_t ldb, size_t n, uint32_t *out);
+
+enum { COB_PREFIX_GROUP = 4, COB_WINDOW_MIN = 3072 };
+
+static inline uint32_t cob_window_key(uint32_t bits)
+{
+    return bits ^ ((0u - (bits & 1u)) & ((1u << 16) - 1u));
+}
+
+static inline uint32_t cob_window_row(const float *a)
+{
+    uint32x4_t bits = vdupq_n_u32(0);
+#pragma clang loop unroll(full)
+    for (int p = 0; p < COB_PREFIX_GROUP; ++p)
+        bits = vsriq_n_u32(vreinterpretq_u32_f32(vld1q_f32(a + p * 4)), bits, 1);
+    bits = vshrq_n_u32(bits, 32 - COB_PREFIX_GROUP);
+    uint32_t result = 0;
+    for (int q = 0; q < 4; ++q) result |= bits[q] << (q * COB_PREFIX_GROUP);
+    return cob_window_key(result);
+}
+
+static __attribute__((noinline)) int cob_window_confirm(const float *row, const float *col,
+                                                        size_t stride)
+{
+    /* The 16-term key is inside an 80-term confirmation window.
+       All probes leave 64 terms on each side of the starting index. */
+    row -= 16;
+    col -= 16 * stride;
+    uint32x4_t diff = vdupq_n_u32(0), neg = diff, used = diff;
+#pragma clang loop unroll_count(4)
+    for (int p = 0; p < 80; p += 4) {
+        const float *q = col + p * stride;
+        const float32x4_t x = vld1q_f32(row + p);
+        const float32x4_t y = {q[0], q[stride], q[2 * stride], q[3 * stride]};
+        const uint32x4_t u = vreinterpretq_u32_f32(x), v = vreinterpretq_u32_f32(y);
+        neg = vsraq_n_u32(neg, u, 31);
+        used = vsubq_u32(used, vandq_u32(vcgtzq_f32(vabsq_f32(x)), vcgtzq_f32(vabsq_f32(y))));
+        diff = vsraq_n_u32(diff, veorq_u32(u, v), 31);
+    }
+    const int ones = (int)vaddvq_u32(neg), hits = (int)vaddvq_u32(diff);
+    return ones >= 8 && ones <= 72 && (hits <= 10 || hits >= 70) && vaddvq_u32(used) >= 24;
+}
+
+static inline unsigned cob_window_index(uint32_t v)
+{
+    return ((v >> 11) ^ v) & (COB_SIGN_GROUPS - 1);
+}
+
+static inline int cob_window_find(cob_sign_index *tab, uint32_t key, const float *a, size_t lda,
+                                  const float *b, size_t ldb)
+{
+    unsigned v = cob_window_index(key);
+    for (unsigned id = tab->head[0][v]; id; id = tab->rows[id - 1].chain[0])
+        if (tab->rows[id - 1].bits == key && cob_window_confirm(a + (id - 1) * lda, b, ldb))
+            return 1;
+    return 0;
+}
+
+/* The central check can miss cancellation confined to one part of
+   the reduction. Screen additional short windows on the cheaper side.
+   Follow up if any magnitude exceeds 1/2 or at least 15 out of 16
+   reach 1/4. These thresholds estimate risk without bounding it. */
+static inline int cob_window_probe(const float *row)
+{
+    float32x4x4_t v = vld1q_f32_x4(row);
+    float32x4_t peak = vabsq_f32(v.val[0]);
+    uint32x4_t seen = vdupq_n_u32(0);
+    for (int q = 0; q < 4; ++q) {
+        float32x4_t x = vabsq_f32(v.val[q]);
+        peak = vmaxq_f32(peak, x);
+        seen = vsubq_u32(seen, vcgeq_f32(x, vdupq_n_f32(.25f)));
+    }
+    return vmaxvq_f32(peak) > .5f || vaddvq_u32(seen) >= 15;
+}
+
+static int cob_window_columns(size_t n, const float *b, size_t ldb)
+{
+    /* Inspect the same 16 positions in every column. */
+    if (n < 4) {
+        for (size_t j = 0; j < n; ++j) {
+            unsigned active = 0;
+            for (size_t p = 0; p < 16; ++p) {
+                float term = __builtin_fabsf(b[p * ldb + j]);
+                if (term > .5f) return 1;
+                active += term >= .25f;
+            }
+            if (active >= 15) return 1;
+        }
+        return 0;
+    }
+    const float32x4_t threshold = vdupq_n_f32(.25f);
+    float32x4_t largest = vdupq_n_f32(0.f);
+    uint32x4_t most = vdupq_n_u32(0);
+    for (size_t j = 0; j < n; j += 4) {
+        uint32x4_t found = vdupq_n_u32(0);
+        const float *col = b + (j + 4 <= n ? j : n - 4);
+#pragma clang loop unroll_count(4)
+        for (size_t p = 0; p < 16; ++p) {
+            float32x4_t term = vabsq_f32(vld1q_f32(col + p * ldb));
+            largest = vmaxq_f32(largest, term);
+            found = vsubq_u32(found, vcgeq_f32(term, threshold));
+        }
+        most = vmaxq_u32(most, found);
+    }
+    return vmaxvq_f32(largest) > .5f || vmaxvq_u32(most) >= 15;
+}
+
+static int cob_window_worth(size_t m, size_t n, const float *a, size_t lda, const float *b,
+                            size_t ldb)
+{
+    if (b && m > n) return cob_window_columns(n, b, ldb);
+    for (size_t i = 0; i < m; ++i)
+        if (cob_window_probe(a + i * lda)) return 1;
+    return 0;
+}
+
+static int cob_sign_extra(int check, cob_sign_index *tab, size_t m, size_t n, const float *a,
+                          size_t lda, const float *b, size_t ldb)
+{
+    if (check && !cob_window_worth(m, n, a, lda, b, ldb)) return 0;
+    memset(tab->head, 0, sizeof(tab->head[0]));
+    for (size_t i = 0; i < m; ++i) {
+        uint32_t line = cob_window_row(a + i * lda);
+        if (!line) continue;
+        cob_sign_row *row = tab->rows + i;
+        unsigned v = cob_window_index(line);
+        if (!b && cob_window_find(tab, line, a, lda, a + i * lda, 1)) return 1;
+        row->bits = line;
+        row->chain[0] = tab->head[0][v];
+        tab->head[0][v] = i + 1;
+    }
+    if (!b) return 0;
+    for (size_t j = 0; j < n; j += COB_SIGN_COLS) {
+        const size_t width = n - j < COB_SIGN_COLS ? n - j : COB_SIGN_COLS;
+        if (!cob_sme_window_signs(b + j, ldb, width, tab->short_codes)) return 1;
+        for (size_t t = 0; t < width; ++t) {
+            uint32_t line = cob_window_key(tab->short_codes[t]);
+            if (cob_window_find(tab, line, a, lda, b + j + t, ldb)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int cob_sign_windows(cob_sign_index *tab, size_t m, size_t n, size_t k, const float *a,
+                            size_t lda, const float *b, size_t ldb)
+{
+    if (k < COB_WINDOW_MIN) return 0;
+    /* A Gram matrix needs only the contiguous row keys. Use denser
+       sampling there. On very long products also compare every fourth
+       key unconditionally, since smaller terms can accumulate error.
+       Odd steps vary the phase relative to power-of-two blocks. */
+    for (size_t p = 64, q = 0;; ++q) {
+        const int check = b && (k < 16384 || (q % 4 != 1));
+        if (cob_sign_extra(check, tab, m, n, a + p, lda, b ? b + p * ldb : NULL, ldb)) return 1;
+        if (p == k - 64) break;
+        const size_t step = b ? 1511 : 281;
+        p = p + step < k - 64 ? p + step : k - 64;
+    }
+    return 0;
+}
+
 static int cob_sign_pairs(size_t m, size_t n, size_t k, const float *a, size_t lda, const float *b,
                           size_t ldb)
 {
@@ -150,6 +316,10 @@ static int cob_sign_pairs(size_t m, size_t n, size_t k, const float *a, size_t l
     int match = 0;
     for (size_t begin = 0; begin < m && !match; begin += COB_SIGN_CHUNK) {
         size_t height = (m - begin < COB_SIGN_CHUNK ? m - begin : COB_SIGN_CHUNK);
+        if (m < 5 || n < 16) {
+            match = cob_sign_windows(tab, height, n, k, a + begin * lda, lda, b, ldb);
+            continue;
+        }
         memset(tab->head, 0, sizeof(tab->head));
         for (size_t i = 0; i < height; ++i) {
             uint64_t line = cob_sign_row_bits(a + (i + begin) * lda + start);
@@ -175,6 +345,7 @@ static int cob_sign_pairs(size_t m, size_t n, size_t k, const float *a, size_t l
                 if (match) break;
             }
         }
+        if (!match) match = cob_sign_windows(tab, height, n, k, a + begin * lda, lda, b, ldb);
     }
     free(tab);
     return match;
@@ -186,7 +357,7 @@ static int cob_sign_pairs(size_t m, size_t n, size_t k, const float *a, size_t l
    last twelve signs separately so at least one key survives. */
 static int cob_sign_gram(size_t m, size_t k, const float *a, size_t lda)
 {
-    /* The Gram workspace cap and K >= 4096 limit the row count.
+    /* The Gram workspace cap and minimum depth limit the row count.
        Keep the one-based chain check local as well. */
     if (m > COB_SIGN_CHUNK) return 1;
     cob_sign_index *tab = malloc(sizeof(*tab) + m * sizeof(cob_sign_row));
@@ -215,6 +386,7 @@ static int cob_sign_gram(size_t m, size_t k, const float *a, size_t lda)
             tab->head[h][v] = i + 1;
         }
     }
+    int result = cob_sign_windows(tab, m, 0, k, a, lda, NULL, 0);
     free(tab);
-    return 0;
+    return result;
 }

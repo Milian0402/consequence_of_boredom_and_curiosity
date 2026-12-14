@@ -311,6 +311,22 @@ __arm_locally_streaming __arm_new("za") static int fused_tiles(FusedWorkspace *w
 #error "Fused blocks require 16-row, 64-column and 64-depth alignment"
 #endif
 
+/* A second Strassen level can add several rounded products to the
+   same output. With larger input magnitudes, shorten the innermost
+   chains. This is a risk estimate based on dispersed samples. */
+static float cob_fused_peak(const float *src, size_t stride, size_t count)
+{
+    float peak = 0.f;
+    for (size_t t = 0; t < 8; ++t) {
+        const float *row = src + ((count - 1) * t / 7) * stride;
+        for (int j = 0; j < 32; ++j) {
+            float v = __builtin_fabsf(row[j]);
+            if (v > peak) peak = v;
+        }
+    }
+    return peak;
+}
+
 int cob_sgemm_sme_fused_tiles(int rows, int cols, int depth, const float *a, int lda,
                               const float *b, int ldb, float *c, int ldc)
 {
@@ -323,7 +339,9 @@ int cob_sgemm_sme_fused_tiles(int rows, int cols, int depth, const float *a, int
         const size_t div = two ? 4 : 2;
         const size_t m = r / div, n = width / div, k = d / div;
         /* Balance the last two blocks instead of ending on a narrow panel. */
-        const size_t k_limit = COB_FUSED_KC;
+        size_t k_limit = COB_FUSED_KC;
+        if (two && k_limit > 640 && cob_fused_peak(a, lda, r) * cob_fused_peak(b, ldb, d) > .5f)
+            k_limit = 640;
         const size_t n_limit = COB_FUSED_NC;
         const size_t kparts = (k + k_limit - 1) / k_limit;
         const size_t kc = (k + 64 * kparts - 1) / (64 * kparts) * 64;

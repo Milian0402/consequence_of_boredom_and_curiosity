@@ -46,7 +46,7 @@ int test_posix_memalign(void **ptr, size_t alignment, size_t size)
     return reject(size) ? ENOMEM : posix_memalign(ptr, alignment, size);
 }
 
-enum input { SEPARATE, SPARSE, REPEATED, POSITIVE, DOTS, BIASED, LONG_PERIOD, FIXED, OFF_GRID };
+enum input { SEPARATE, SPARSE, REPEATED, POSITIVE, DOTS, BIASED, LONG_PERIOD, FIXED, OFF_GRID, SHIFTED };
 
 static int product(int m, int n, int k, enum input kind, int fail)
 {
@@ -64,19 +64,17 @@ static int product(int m, int n, int k, enum input kind, int fail)
         if (kind == SEPARATE || kind == SPARSE) {
             x = p < k / 2 ? 0x1p-15f : 1;
             y = p < k / 2;
-        } else if (kind == POSITIVE || kind == BIASED || kind == LONG_PERIOD) {
+        } else if (kind == POSITIVE || kind == BIASED || kind == LONG_PERIOD || kind == SHIFTED) {
             /* The inputs are biased but have many distinct levels. */
             /* The longer periods do not recur within one 512-term slab. */
-            int pa = kind == LONG_PERIOD ? 521 : 149;
-            int pb = kind == LONG_PERIOD ? 523 : 151;
+            int pa = kind == LONG_PERIOD || kind == SHIFTED ? 521 : 149;
+            int pb = kind == LONG_PERIOD || kind == SHIFTED ? 523 : 151;
             x = (p % 2 ? .25f : .875f) + (p % pa) / 8192.f;
             y = (p % 2 ? 1 : .125f) - (p % pb) / 8192.f;
             /* Preserve a positive dot but break the initial sign runs
                that would otherwise trigger the wide fallback. */
-            if (kind != POSITIVE && p % 11 == 2) {
-                x = -x;
-                y = -y;
-            }
+            if (kind != POSITIVE && p % 11 == 2) x = -x;
+            if (kind != POSITIVE && p % 11 == (kind == SHIFTED ? 6 : 2)) y = -y;
         } else if (kind == FIXED || kind == OFF_GRID) {
             x = (121 + p % 7) * 0x1p-7f;
             y = (-128 + p % 3) * 0x1p-7f;
@@ -251,9 +249,12 @@ int main(void)
     ok &= product(512, 1533, 9216, BIASED, 1);
     ok &= product(67, 521, 16383, LONG_PERIOD, 0);
     ok &= product(65, 130, 32769, LONG_PERIOD, REJECT_ALL);
-    /* Reject the combined workspace, let the fallback write its
+    /* Matching signs trigger FP64 and the stack-only fallback. With
+       staggered signs the product stays biased but uses short sums.
+       Reject the combined workspace, let the fallback write its
        first partial product, then reject the next panel. */
-    ok &= product(512, 1533, 9216, LONG_PERIOD, REJECT_FIRST_AND_FOURTH);
+    ok &= product(512, 1533, 9216, LONG_PERIOD, REJECT_ALL);
+    ok &= product(512, 1533, 9216, SHIFTED, REJECT_FIRST_AND_FOURTH);
     /* A failed deinterleave buffer must fall back to the strided
        narrow kernel. All these dots are exactly representable. */
     for (int n = 2; n <= 4; ++n) ok &= product(37, n, 1279, DOTS, REJECT_ALL);
