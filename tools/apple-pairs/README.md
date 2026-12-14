@@ -2,6 +2,8 @@
 
 This is a second experiment using the [same benchmark binary](../apple-rank/bench.cpp). It checks whether the result on the 35 public shapes survives a change in timing order and batch length. It has no effect on the [registered ranking](../apple-rank/protocol.md).
 
+The separate [geometry checks](geometry.md) cover other sizes and DeepBench workloads. The [confirmation tests](confirmation.md) draw sizes from a frozen commit and measure each packed interface separately.
+
 ## Design
 
 Run the new COB against each of the 14 configurations, the previous release and a second label for the identical COB function. For each shape, opponent and seed, start a fresh process. Warm the methods and verify all values before measuring four back-to-back segments in ABBA or BAAB order. Reverse the order twice over four seeds. This gives each implementation the same average position within the block. The two labels in the self-comparison call exactly the same code. The spread there gives a sense of measurement noise.
