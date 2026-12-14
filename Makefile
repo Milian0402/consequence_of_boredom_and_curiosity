@@ -236,7 +236,7 @@ endef
 $(foreach target,$(SME_OUTPUTS),$(eval $(call cob_track_sme_config,$(target))))
 save_sme_config = @printf '%s\n' '$(SME_CONFIG)' > "$@.sme-config"
 
-$(BUILD_DIR)/strassen_sme_leaf.o: $(SME_SRC) src/cob_sme_plan.h src/cob_sme_pipeline.inc src/cob_sme_dots.inc src/cob_sme_strassen.inc src/cob_sme_wide.inc | $(BUILD_DIR)
+$(BUILD_DIR)/strassen_sme_leaf.o: $(SME_SRC) src/cob_sme_plan.h src/cob_sme_pipeline.inc src/cob_sme_dots.inc src/cob_sme_strassen.inc src/cob_sme_wide.inc src/cob_sme_fixed.inc | $(BUILD_DIR)
 	$(COB_SME_CC) $(CFLAGS) $(SME_FLAGS) $(APPLE_WIDE_DEFINE) -c $(SME_SRC) -o $@
 	$(save_sme_config)
 

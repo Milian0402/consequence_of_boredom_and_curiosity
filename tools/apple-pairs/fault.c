@@ -34,7 +34,7 @@ int test_posix_memalign(void **ptr, size_t alignment, size_t size)
     return reject(size) ? ENOMEM : posix_memalign(ptr, alignment, size);
 }
 
-enum input { SEPARATE, SPARSE, REPEATED, POSITIVE, DOTS, BIASED, LONG_PERIOD };
+enum input { SEPARATE, SPARSE, REPEATED, POSITIVE, DOTS, BIASED, LONG_PERIOD, FIXED, OFF_GRID };
 
 static int product(int m, int n, int k, enum input kind, int fail)
 {
@@ -65,6 +65,9 @@ static int product(int m, int n, int k, enum input kind, int fail)
                 x = -x;
                 y = -y;
             }
+        } else if (kind == FIXED || kind == OFF_GRID) {
+            x = (121 + p % 7) * 0x1p-7f;
+            y = (-128 + p % 3) * 0x1p-7f;
         } else if (kind == DOTS) {
             x = ((p * 73 + p / 71) % 127 - 63) / 64.f;
             y = ((p * 47 + p / 17) % 113 - 56) / 64.f;
@@ -74,6 +77,8 @@ static int product(int m, int n, int k, enum input kind, int fail)
             b[(size_t)p * ldb + j] = j >= n ? NAN : (kind == SPARSE && j >= n / 2 ? 0.f : y);
         expected += (double)x * y;
     }
+    const float delta = 13 * 0x1p-8f;
+    if (kind == OFF_GRID) b[(size_t)(k - 1) * ldb + n - 1] += delta;
     for (size_t p = 0; p < (size_t)m * ldc; ++p) c[p] = NAN;
     attempts = failures = 0;
     reject_at = fail;
@@ -89,6 +94,7 @@ static int product(int m, int n, int k, enum input kind, int fail)
                 continue;
             }
             double ref = kind == SPARSE && j >= n / 2 ? 0 : expected;
+            if (kind == OFF_GRID && j == n - 1) ref += (double)a[k-1] * delta;
             double error = fabs(value - ref);
             if (!(error <= .002)) ++bad;
             if (error > max) max = error;
@@ -99,6 +105,14 @@ static int product(int m, int n, int k, enum input kind, int fail)
     free(a);
     free(b);
     free(c);
+    if (kind == FIXED || kind == OFF_GRID) {
+        const size_t padded = (size_t)((m + 15) & ~15) + ((n + 63) & ~63);
+        if (first_request != padded * ((k + 63) & ~63)) return 0;
+        /* The sampled rows of B only contain the even multiples.
+           The valid product should finish in one allocation. Changing
+           one unsampled entry must instead reach the wide fallback. */
+        if (!fail && (kind == FIXED ? attempts != 1 : attempts < 2)) return 0;
+    }
     if (kind == DOTS &&
         (attempts != 1 || first_request != (size_t)n * ((k + 15) & ~15) * sizeof(float))) {
         fprintf(stderr, "Expected a single packing allocation, saw %d, first %zu bytes\n", attempts,
@@ -178,6 +192,17 @@ int main(void)
     /* A failed deinterleave buffer must fall back to the strided
        narrow kernel. All these dots are exactly representable. */
     for (int n = 2; n <= 4; ++n) ok &= product(37, n, 1279, DOTS, REJECT_ALL);
+    /* The checked integer product must reject before updating C.
+       Exercise the wide fallback with and without its workspace. */
+    int integer = 0;
+    size = sizeof(integer);
+    if (!sysctlbyname("hw.optional.arm.SME_I8I32", &integer, &size, NULL, 0) && integer) {
+        ok &= product(131, 197, 1281, FIXED, 0);
+        ok &= product(131, 197, 1281, FIXED, 1);
+        ok &= product(131, 197, 1281, FIXED, REJECT_ALL);
+        ok &= product(131, 197, 1281, OFF_GRID, 0);
+        ok &= product(131, 197, 1281, OFF_GRID, 2);
+    }
     ok &= patch(0);
     ok &= patch(3);
     ok &= patch(REJECT_ALL);

@@ -13,6 +13,9 @@
 extern int cob_sgemm_sme_fused_tiles(int, int, int, const float *, int, const float *, int, float *,
                                      int);
 
+extern int cob_sgemm_sme_fixed(int, int, int, const float *, int, const float *, int, float *,
+                               int, int, float, float);
+
 enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC, NEAR_ONE, SEPARATE, SWAPPED, BANDS,
                SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN, BIASED, HALFWAY };
 
@@ -224,7 +227,7 @@ static int check_isolated_row(void)
    round thousands of times in the same direction. Check all four pairs. */
 static int check_outlier(int n, int k, int row, int col, int mode, int pad)
 {
-    enum { m = 67 };
+    const int m = mode == 6 ? 1 : (mode == 5 ? 32 : 67);
     const int lda = k + pad, ldb = n + 3 * pad, ldc = n + 7 * pad;
     float *a = matrix(m * lda), *b = matrix(k * ldb), *c = matrix(m * ldc);
     double ref[2][2] = {{0}};
@@ -245,6 +248,24 @@ static int check_outlier(int n, int k, int row, int col, int mode, int pad)
             } else {
                 y[1] = p < 475 ? 1.f - 0x1p-16f : -.999f;
             }
+        } else if (mode == 3) {
+            /* The last column alone invalidates the half-sized prefix. */
+            x[0] = x[1] = 1.f;
+            y[0] = .5f;
+            y[1] = operand(HALFWAY, 0, p, k, 1);
+        } else if (mode == 4) {
+            /* Every other product rounds upward in one hidden dot. */
+            x[1] = p % 2 ? x[0] : 1.f - 0x1p-16f;
+            y[1] = p % 2 ? y[0] : 1.f - 0x1p-16f;
+        } else if (mode == 5) {
+            /* The ramps cancel. A small positive offset should survive. */
+            x[0] = x[1] = 1.f;
+            y[0] = y[1] = (p < k / 2 ? p : k / 2 - p) * 0x1p-10f + 0x1p-17f;
+        } else if (mode == 6) {
+            /* Only one column is correlated, after a mixed prefix. */
+            const int d = 1 + p % 4;
+            x[1] = p < 32 ? x[0] : 1.f - d * 0x1p-24f;
+            y[1] = p < 32 ? 0.f : 1.f - (64 - d) * 0x1p-24f;
         }
         for (int i = 0; i < m; ++i) a[i * lda + p] = x[i == row];
         for (int j = 0; j < n; ++j) b[p * ldb + j] = y[j == col];
@@ -311,6 +332,67 @@ static int check_periodic_column(int kind)
     return ok;
 }
 
+/* Exercise both fixed-point formats directly, then call the public
+   entry point with a fresh copy of the output. The three possible row
+   and column patterns cover the last active lane of every panel. */
+static int check_fixed(int m, int n, int k, int group, int pad)
+{
+    const int lda = k + pad, ldb = n + 3 * pad, ldc = n + 7 * pad;
+    const float left = 0x1p-7f, right = 0x1p-6f;
+    float *a = matrix(m * lda), *b = matrix(k * ldb), *c = matrix(m * ldc);
+    double ref[3][3] = {{0}};
+    for (int p = 0; p < k; ++p) {
+        const int hi = group == 2 ? 128 : 127;
+        const int x[3] = {-128, hi - p % 3, 125 - p % 5};
+        const int y[3] = {hi, -128 + p % 5, 120 + p % 4};
+        for (int i = 0; i < m; ++i) a[i * lda + p] = left * x[i % 3];
+        for (int j = 0; j < n; ++j) b[p * ldb + j] = right * y[j % 3];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) ref[i][j] += (double)x[i] * y[j] * left * right;
+    }
+    int ok = 1;
+    for (int direct = 1; direct >= 0; --direct) {
+        if (!direct && (m < 128 || n < 128)) break;
+        for (int i = 0; i < m * ldc; ++i) c[i] = NAN;
+        if (direct)
+            ok &= cob_sgemm_sme_fixed(m, n, k, a, lda, b, ldb, c, ldc, group, left, right);
+        else
+            cob_sgemm_rowmajor(m, n, k, a, lda, b, ldb, c, ldc);
+        for (int i = 0; i < m; ++i) {
+            for (int j = 0; j < n; ++j)
+                if (c[i * ldc + j] != (float)ref[i % 3][j % 3]) ok = 0;
+            for (int j = n; j < ldc; ++j)
+                if (!isnan(c[i * ldc + j])) ok = 0;
+        }
+    }
+    /* No stores are allowed even when the last input element is the
+       first mismatch. A rejection must leave the ordinary path usable. */
+    for (int i = 0; i < m * ldc; ++i) c[i] = NAN;
+    for (int side = 0; side < 2; ++side) {
+        float *last = side ? b + (k - 1) * ldb + n - 1 : a + (m - 1) * lda + k - 1;
+        const float save = *last;
+        const float step = side ? right : left;
+        const float bad[] = {step * (group == 4 ? 128 : 129), -129 * step, .5f * step, .1f,
+                             -0.f, INFINITY, NAN};
+        for (size_t t = 0; t < sizeof(bad) / sizeof(*bad); ++t) {
+            *last = bad[t];
+            if (cob_sgemm_sme_fixed(m, n, k, a, lda, b, ldb, c, ldc, group, left, right)) ok = 0;
+            for (int i = 0; i < m * ldc; ++i)
+                if (!isnan(c[i])) ok = 0;
+        }
+        *last = save;
+    }
+    if (cob_sgemm_sme_fixed(m, n, k, a, lda, b, ldb, c, ldc, 8, left, right) ||
+        cob_sgemm_sme_fixed(m, n, k, a, lda, b, ldb, c, ldc, group, .3f, right))
+        ok = 0;
+    ok &= intact(a, m * lda) && intact(b, k * ldb) && intact(c, m * ldc);
+    if (!ok) fprintf(stderr, "Fixed-point failure at %d x %d x %d, group %d\n", m, n, k, group);
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
 int main(void)
 {
     int sme = 0;
@@ -318,6 +400,16 @@ int main(void)
     if (sysctlbyname("hw.optional.arm.FEAT_SME2p1", &sme, &size, NULL, 0) || !sme) {
         puts("Skipping Apple pipeline tests on a CPU without SME2.1");
         return EXIT_SUCCESS;
+    }
+    size_t fixed = 0;
+    for (int group = 2; group <= 4; group += 2) {
+        const char *key = group == 4 ? "hw.optional.arm.SME_I8I32" : "hw.optional.arm.SME_I16I32";
+        size = sizeof(sme);
+        if (sysctlbyname(key, &sme, &size, NULL, 0) || !sme) continue;
+        if (!check_fixed(129, 193, 1025, group, 1) || !check_fixed(128, 128, 1536, group, 0) ||
+            !check_fixed(17, 19, 65536, group, 1))
+            return EXIT_FAILURE;
+        fixed += 3;
     }
     if (!check(16, 64, 301, 0, HALFWAY) || !check(16, 64, 302, 0, HALFWAY) ||
         !check(17, 65, 319, 1, HALFWAY) || !check(33, 1, 448, 0, HALFWAY) ||
@@ -331,6 +423,13 @@ int main(void)
     for (int pad = 0; pad <= 1; ++pad)
         if (!check_outlier(32, 4337, 35, 23, 1, pad) ||
             !check_outlier(40, 2048, 35, 23, 2, pad)) return EXIT_FAILURE;
+    if (!check_outlier(131, 302, 35, 130, 3, 0) || !check_outlier(131, 320, 35, 130, 3, 0) ||
+        !check_outlier(131, 357, 35, 130, 3, 0) || !check_outlier(40, 4093, 0, 0, 4, 1))
+        return EXIT_FAILURE;
+    for (int pad = 0; pad <= 1; ++pad)
+        if (!check_outlier(48, 1536, 0, 0, 5, pad) ||
+            !check_outlier(1024, 2048, 0, 0, 6, pad))
+            return EXIT_FAILURE;
     const int cases[][3] = {
         {8, 8, 4},         {8, 8, 64},        {8, 16, 24},       {8, 32, 16},
         {16, 8, 32},       {16, 16, 12},      {16, 16, 17},      {16, 16, 20},
@@ -514,6 +613,6 @@ int main(void)
         !check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 69);
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 77 + fixed);
     return EXIT_SUCCESS;
 }

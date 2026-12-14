@@ -198,6 +198,163 @@ def interior():
                         yield "cycle_window_" + label, m, n, x, y, i, j, a, b
 
 
+def masked_cycles():
+    """Interleave a recurring value with zeros or unrelated signed inputs."""
+    for k in (973, 1237, 1536, 1859, 2048, 2457, 2816, 3354, 4093, 4096,
+              4453, 6144, 8192, 8259, 16384, 32769):
+        p = np.arange(k, dtype=np.int64)
+        rng = np.random.default_rng(k + 782)
+        x, y = rng.random((2, k), dtype=np.float32) - .5
+        a = np.ones(k, dtype=np.float32)
+        alt = np.where(p // (k // 2) % 2, -1., 1.).astype(np.float32)
+        near = 1. - 2**-16
+        for period in (2, 3, 4, 5, 7, 9, 13, 16, 24, 35, 64):
+            for shift in sorted({0, 1, period // 2}):
+                bit = np.float32(1. - 2**-(16 + shift % 3))
+                for width in sorted({1, period // 2}):
+                    if k > 4096 and width == 1 and shift == 1:
+                        continue
+                    mask = ((p - shift) % period < width).astype(np.float32)
+                    if mask.sum() < 297:
+                        continue
+                    tag = f"{period}_{shift}_{width}"
+                    common = (17, 40, x, y, 0, 0)
+                    yield "b_" + tag, *common, a, mask*bit
+                    yield "ab_" + tag, *common, mask, mask*bit
+                    yield "a_" + tag, *common, mask*bit, a
+                    yield "cancel_" + tag, *common, mask*bit, alt
+                    yield "opposite_" + tag, *common, mask*bit, alt*mask
+                    if k < 3072:
+                        continue
+                    yield "flip_" + tag, *common, .9347*mask, alt*mask*.89971
+                    for label, cut in (("step_", .5), ("edge_", .59)):
+                        b = np.where(p < k*cut, near, -1.).astype(np.float32)
+                        yield label + tag, *common, mask, mask*b
+                    yield "noise_" + tag, *common, np.where(mask, bit, x), np.where(mask, bit, y)
+
+
+def ramps():
+    """Give two opposing trends a small offset, with or without a mixed background."""
+    for k in (302, 509, 512, 777, 896, 1024, 1136, 1408, 1536, 1859, 2048, 2559, 3171,
+              4095, 4301, 6144, 8192, 12745, 16384, 32768, 65536):
+        p = np.arange(k)
+        x, y = np.random.default_rng(k + 782).random((2, k), dtype=np.float32) - .5
+        one = np.ones_like(x)
+        half = k // 2
+        scale = 2. ** -half.bit_length()
+        cross = np.where(p < half, p, half - p) * scale
+        sign = np.where(p < half, 1, -1)
+        slope = np.abs(cross)
+        for tag, wave in (("ramp", cross), ("mirror", np.where(p < half, p, p-k) * scale),
+                          ("opposed", (p - half) * scale), ("tent", sign * (.965 - .9*slope)),
+                          ("linear", slope), ("center", sign * (.5 - slope)),
+                          ("sin", np.sin(2*np.pi*p/k) * .875),
+                          ("cos", np.cos(2*np.pi*p/k) * .875)):
+            for bits in (17, 15, 20):
+                v = (wave + 2. ** -bits).clip(-1, 1).astype(np.float32)
+                for kind, u in (("one", one), ("low", one - 2**-16),
+                                ("slope", slope.astype(np.float32))):
+                    if kind == "slope" and bits != 17:
+                        continue
+                    label = f"{kind}_{tag}_{bits}"
+                    yield "full_" + label, 32, 48, u, v, 0, 0, u, v
+                    yield "row_" + label, 17, 40, x, y, 0, 0, u, v
+                    yield "col_" + label, 17, 40, x, y, 0, 0, v, u
+                    yield "swap_" + label, 32, 48, v, u, 0, 0, v, u
+                    if k <= 8192 and bits == 17:
+                        yield "vector_" + label, 1, 128, u, v, 0, 0, u, v
+                        yield "vector_sparse_" + label, 1, 128, x, y, 0, 0, u, v
+                        yield "n1_" + label, 64, 1, u, v, 0, 0, u, v
+
+
+def after_prefix():
+    """Hide a near-constant product behind 32 mixed terms."""
+    for k in (511, 512, 708, 833, 1024, 1279, 1537, 1967, 2048, 2237, 3072, 3571, 4031,
+              4096, 4453, 8192, 11264, 16384):
+        p = np.arange(k)
+        x, y = np.random.default_rng(k + 182).random((2, k), dtype=np.float32) - .5
+        for period in (3, 4, 7, 9, 13, 16, 24, 32, 65):
+            for phase in (0, 1, 3):
+                if phase >= period:
+                    continue
+                t = 1 + (p + phase) % period
+                a = np.where(p < 32, x, 1. - t * 2**-24).astype(np.float32)
+                for shift in (64, 128, 256):
+                    if period >= shift:
+                        continue
+                    b = np.where(p < 32, 0., 1. - (shift - t) * 2**-24).astype(np.float32)
+                    label = f"{period}_{shift}_{phase}"
+                    if phase == 0 and period <= 16:
+                        yield "hidden_" + label, 1, 1024, x, y, 0, 0, a, b
+                    if phase == 1:
+                        yield "vec_" + label, 1, 129, x, y, 0, 0, a, b
+                        yield "pairs_" + label, 2, 256, x, y, 0, 0, a, b
+                    yield "dense_" + label, 17, 40, x, y, 0, 0, a, b
+                    yield "swapped_" + label, 32, 32, x, y, 0, 0, b, a
+                    if k >= 1536 and phase == 3:
+                        flip = np.where(p < k/2, b, -b)
+                        yield "flip_" + label, 17, 40, x, y, 0, 0, a, flip
+                        yield "cancel_" + label, 1, 128, x, y, 0, 0, a, flip
+
+
+def interrupted():
+    """Interrupt a gradual drift, including a gap through the middle."""
+    for k in (302, 319, 385, 432, 511, 534, 639, 713, 913, 1041, 1536, 1859,
+              2048, 2559, 3171, 4095, 4301, 6144, 8179, 12443, 16382, 24578, 32768, 65536):
+        p = np.arange(k)
+        x, y = np.random.default_rng(k + 487).random((2, k), dtype=np.float32) - .5
+        for period in (3, 5, 10, 16, 24, 31, 43, 127):
+            t = 1 + (p + 1) % period
+            u = (1. - t * 2**-24).astype(np.float32)
+            v = (1. - (128 - t) * 2**-24).astype(np.float32)
+            for tag, mask in (("both", (p >= 32) & (np.abs(p - k//2) >= 8) & (p < k-8)),
+                              ("blocks", (p >= 64) & (p < k//2)), ("after", p >= k//2 + 16),
+                              ("gaps", (p % 97 >= 32) & (p % 23 != 5)), ("odd", p % 2 != 0),
+                              ("tail", np.abs(p - k//2) < k//4),
+                              ("full", np.ones_like(p, dtype=bool)),
+                              ("short", (p >= k//4) & (p < k//4 + 494))):
+                length = mask.sum()
+                if length < 297:
+                    continue
+                a = np.where(mask, u, x)
+                b = np.where(mask, v, y)
+                label = f"{tag}_{period}"
+                yield "dense_" + label, 17, 40, x, y, 0, 0, a, b
+                yield "swap_" + label, 32, 32, x, y, 0, 0, b, a
+                if k <= 8192:
+                    yield "one_" + label, 1, 128, x, y, 0, 0, a, b
+                    yield "n1_" + label, 64, 1, x, y, 0, 0, a, b
+                cut = np.argmax(np.cumsum(mask) >= length * .53)
+                flip = np.where(p <= cut, b, -b)
+                yield "cancel_" + label, 17, 40, x, y, 0, 0, a, flip
+                if k >= 1536:
+                    yield "cancel_one_" + label, 1, 128, x, y, 0, 0, a, flip
+                if k <= 4096:
+                    yield "cancel_all_" + label, 17, 40, a, flip, 0, 0, a, flip
+
+
+def waves():
+    """Include periodic functions whose magnitudes rarely repeat exactly."""
+    for k in (302, 385, 511, 534, 639, 913, 1024, 1536, 1859, 2048, 2559, 3171, 4095,
+              4301, 6144, 8179, 12443, 16382, 32768, 65536):
+        p = np.arange(k)
+        x, y = np.random.default_rng(k + 939).random((2, k), dtype=np.float32) - .5
+        one = np.ones_like(x)
+        for period in (3, 7, 23, 47, 63, 79, 128, 255, 503):
+            if k < period:
+                continue
+            t = p % period
+            square = np.where(t < period//2, .95, -.955).astype(np.float32)
+            triangle = np.where(t < period//2, t, t - period) / period * 1.98
+            for tag, wave in (("sine", np.sin(2*np.pi*p/period)), ("tri", triangle),
+                              ("square", square)):
+                v = (wave * .99 + 2**-16).astype(np.float32)
+                label = f"{tag}_{period}"
+                yield "unit_" + label, 32, 48, x, y, 0, 0, one, v
+                yield "wave_" + label, 32, 48, x, y, 0, 0, v, v * .99 + .001
+                yield "full_" + label, 32, 48, one, v, 0, 0, one, v
+
+
 def evaluate(methods, case, m, n, x, y, i, j, a, b):
     k = len(x)
     vectors = (x, y, a, b)
@@ -236,7 +393,8 @@ def main():
     out.writerow("test m n k row col name target actual max_error passed".split())
     bad = dict.fromkeys(methods, 0)
     count = 0
-    for suite in (cases(False), cases(True), periodic(), long_cycles(), interior()):
+    for suite in (cases(False), cases(True), periodic(), long_cycles(), interior(),
+                  masked_cycles(), ramps(), after_prefix(), interrupted(), waves()):
         for inputs in suite:
             count += 1
             for result in evaluate(methods, *inputs):

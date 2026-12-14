@@ -147,13 +147,14 @@ COB_SME_INLINE svfloat32_t cob_sme_left_value(const float *row, svbool_t live, p
 }
 
 /* Interleave rows 0,4,8,12, then 1,5,9,13, etc. A second four-way
-   zip gives columns in order. All of ZA remains available to the product. */
+   zip gives columns in order. All of ZA remains available to the product.
+   On an edge, map inactive lanes to row zero. The height is positive,
+   rows accumulate independently and only live rows are stored. */
 COB_SME_INLINE svfloat32x4_t cob_sme_zip_rows(const float *a, size_t lda, size_t height,
                                               svbool_t live, size_t row, ptrdiff_t delta,
                                               int sign) __arm_streaming
 {
-#define COB_ROW(i)                                                                                 \
-    ((i) < height ? cob_sme_left_value(a + (i) * lda, live, delta, sign) : svdup_f32(0))
+#define COB_ROW(i) cob_sme_left_value(a + ((i) < height ? (i) : 0) * lda, live, delta, sign)
     return svzip_f32_x4(
         svcreate4_f32(COB_ROW(row), COB_ROW(row + 4), COB_ROW(row + 8), COB_ROW(row + 12)));
 #undef COB_ROW
@@ -163,14 +164,14 @@ COB_SME_INLINE svfloat32x4_t cob_sme_zip_rows(const float *a, size_t lda, size_t
     svzip_f32_x4(                                                                                  \
         svcreate4_f32(svget4_f32(r0, i), svget4_f32(r1, i), svget4_f32(r2, i), svget4_f32(r3, i)))
 
-COB_SME_INLINE void cob_sme_transpose_sum(float *dst, const float *a, size_t lda, svbool_t live,
-                                          ptrdiff_t delta, int sign) __arm_streaming
+COB_SME_INLINE void cob_sme_transpose_sum(size_t height, float *dst, const float *a, size_t lda,
+                                          svbool_t live, ptrdiff_t delta, int sign) __arm_streaming
 {
     const svcount_t all = svptrue_c32();
-    svfloat32x4_t r0 = cob_sme_zip_rows(a, lda, 16, live, 0, delta, sign);
-    svfloat32x4_t r1 = cob_sme_zip_rows(a, lda, 16, live, 1, delta, sign);
-    svfloat32x4_t r2 = cob_sme_zip_rows(a, lda, 16, live, 2, delta, sign);
-    svfloat32x4_t r3 = cob_sme_zip_rows(a, lda, 16, live, 3, delta, sign);
+    svfloat32x4_t r0 = cob_sme_zip_rows(a, lda, height, live, 0, delta, sign);
+    svfloat32x4_t r1 = cob_sme_zip_rows(a, lda, height, live, 1, delta, sign);
+    svfloat32x4_t r2 = cob_sme_zip_rows(a, lda, height, live, 2, delta, sign);
+    svfloat32x4_t r3 = cob_sme_zip_rows(a, lda, height, live, 3, delta, sign);
     svst1_f32_x4(all, dst, COB_COLUMNS(0));
     svst1_f32_x4(all, dst + 64, COB_COLUMNS(1));
     svst1_f32_x4(all, dst + 128, COB_COLUMNS(2));
@@ -180,7 +181,7 @@ COB_SME_INLINE void cob_sme_transpose_sum(float *dst, const float *a, size_t lda
 COB_SME_INLINE void cob_sme_transpose(float *dst, const float *a, size_t lda,
                                       svbool_t live) __arm_streaming
 {
-    cob_sme_transpose_sum(dst, a, lda, live, 0, 0);
+    cob_sme_transpose_sum(16, dst, a, lda, live, 0, 0);
 }
 
 /* Narrow outputs have no reuse for packed A. Feed four transposed
@@ -353,7 +354,7 @@ COB_SME_INLINE void cob_sme_advance_a_sum(const float *ap, const float *bp, size
                 __asm__ volatile("prfm pldl2keep, [%0]" ::"r"(ahead));
                 if (sign) __asm__ volatile("prfm pldl2keep, [%0]" ::"r"(ahead + delta));
             }
-        cob_sme_transpose_sum(next + off * 16, a + off, lda, svptrue_b32(), delta, sign);
+        cob_sme_transpose_sum(16, next + off * 16, a + off, lda, svptrue_b32(), delta, sign);
 #pragma clang loop unroll_count(2)
         for (size_t q = d; q < d + 32; q += 4)
             cob_sme_dot4(svld1_f32_x4(all, ap + q * 16), bp + q * 64);
@@ -361,8 +362,8 @@ COB_SME_INLINE void cob_sme_advance_a_sum(const float *ap, const float *bp, size
     if (bulk < depth) {
         if (!second)
             for (size_t d = bulk; d < depth; d += 16)
-                cob_sme_transpose_sum(next + d * 16, a + d, lda, svwhilelt_b32_u64(d, depth), delta,
-                                      sign);
+                cob_sme_transpose_sum(16, next + d * 16, a + d, lda, svwhilelt_b32_u64(d, depth),
+                                      delta, sign);
         micro_kernel_1x4(ap + bulk * 16, bp + bulk * 64, depth - bulk);
     }
 }
@@ -671,19 +672,19 @@ static int cob_sme_stream_columns(int m, int n, int k, const float *a, int lda, 
 
 /* Work from right to left so the last tile is full width. As it
    consumes each group of 16 depth values, overwrite just that group
-   with the next 16 rows of A. Only one 48 KiB panel is needed. */
-COB_SME_INLINE void cob_sme_direct_next(size_t k, float *ap, const float *b, int ldb,
+   with up to 16 new rows of A. Only one 48 KiB panel is needed. */
+COB_SME_INLINE void cob_sme_direct_next(size_t height, size_t k, float *ap, const float *b, int ldb,
                                         const float *a, int lda) __arm_streaming __arm_inout("za")
 {
     size_t p = 0;
     for (; p + 16 <= k; p += 16) {
         cob_sme_short_k_tile(16, ap + p * 16, b + p * ldb, ldb, svptrue_c32());
-        cob_sme_transpose(ap + p * 16, a + p, lda, svptrue_b32());
+        cob_sme_transpose_sum(height, ap + p * 16, a + p, lda, svptrue_b32(), 0, 0);
     }
     if (p < k) {
         const svbool_t live = svwhilelt_b32_u64(p, k);
         cob_sme_short_k_tile((int)(k - p), ap + p * 16, b + p * ldb, ldb, svptrue_c32());
-        cob_sme_transpose(ap + p * 16, a + p, lda, live);
+        cob_sme_transpose_sum(height, ap + p * 16, a + p, lda, live, 0, 0);
     }
 }
 
@@ -691,7 +692,7 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_direct_rows(
     size_t m, size_t n, size_t depth, const float *left, int lda, const float *right, int ldb,
     float *c, int ldc, size_t max_depth)
 {
-    if (svcntsw() != 16 || n < 64) return 0;
+    if (svcntsw() != 16 || m < 16 || n < 64) return 0;
     /* A single panel, reused in-place, leaves stack space for the caller. */
     enum { panel_depth = 768 };
     const size_t limit = min_size(panel_depth, max_depth);
@@ -711,9 +712,7 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_direct_rows(
         const svcount_t all = svptrue_c32();
         for (size_t i = 0; i < m; i += 16) {
             const size_t height = min_size(16, m - i);
-            if (height < 16)
-                cob_sme_pack_short_a((int)height, (int)k, a + i * lda, lda, ap);
-            else if (!i)
+            if (!i)
                 for (size_t p = 0; p < k; p += 16)
                     cob_sme_transpose(ap + p * 16, a + p, lda, svwhilelt_b32_u64(p, k));
             for (size_t tiles = (n + 63) / 64; tiles > 0; --tiles) {
@@ -730,7 +729,9 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_direct_rows(
                     continue;
                 }
                 if (j == 0 && m - i >= 32)
-                    cob_sme_direct_next(k, ap, b, ldb, a + (i + 16) * lda, lda);
+                    cob_sme_direct_next(16, k, ap, b, ldb, a + (i + 16) * lda, lda);
+                else if (j == 0 && m - i > 16)
+                    cob_sme_direct_next(m - i - 16, k, ap, b, ldb, a + (i + 16) * lda, lda);
                 else
                     cob_sme_short_k_tile((int)k, ap, b + j, ldb, live);
                 cob_sme_finish_tile(out, ldc, height, width, t == 0, depth <= kc);

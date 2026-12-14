@@ -691,7 +691,7 @@ int cob_sgemm_strassen_sme_leaf(int m, int n, int k, const float* a, int lda,
 }
 
 /* The vector kernel broadcasts each group of four A coefficients over as
-   many as 512 contiguous columns of B. Keep results in ZA for up to 256
+   many as 1024 contiguous columns of B. Keep results in ZA for up to 256
    depth steps before combining with any earlier slab. */
 COB_SME_INLINE void cob_sme_vector_tile(int rows, int groups, int columns, int k, const float *a,
                                         int lda, const float *b, int ldb, float *c, int ldc,
@@ -699,8 +699,8 @@ COB_SME_INLINE void cob_sme_vector_tile(int rows, int groups, int columns, int k
 {
     const svcount_t full = svptrue_c32();
     const svcount_t last = svwhilelt_c32_u64(64u * (groups - 1), (unsigned)columns, 4);
-    /* One row can afford a second group of accumulators for the odd
-       depths. This removes the dependency between consecutive FMAs. */
+    /* For a single row up to 512 columns, use a second bank for odd
+       depths. A 1024-column tile needs all 16 groups for its outputs. */
     svzero_za();
     const svbool_t lanes = svptrue_b32();
     int p = 0;
@@ -726,8 +726,8 @@ COB_SME_INLINE void cob_sme_vector_tile(int rows, int groups, int columns, int k
         for (int g = 0; g < groups; ++g) {                                                         \
             const svcount_t mask = g + 1 == groups ? last : full;                                  \
             const float *bp = b + (size_t)(p + lane) * ldb + 64 * g;                               \
-            const svfloat32x4_t right = svld1_f32_x4(mask, bp);                                    \
-            const int offset = rows == 1 && ((lane) & 1) ? groups : 0;                             \
+            const svfloat32x4_t right = prime ? svldnt1_f32_x4(mask, bp) : svld1_f32_x4(mask, bp); \
+            const int offset = rows == 1 && groups <= 8 && ((lane) & 1) ? groups : 0;              \
             svmla_lane_za32_f32_vg1x4(offset + g, right, left0, lane);                             \
             if (rows >= 2) {                                                                       \
                 svmla_lane_za32_f32_vg1x4(groups + g, right, left1, lane);                         \
@@ -764,7 +764,7 @@ COB_SME_INLINE void cob_sme_vector_tile(int rows, int groups, int columns, int k
         for (int g = 0; g < groups; ++g) {
             const svcount_t mask = g + 1 == groups ? last : full;
             svfloat32x4_t result = svread_za32_f32_vg1x4(i * groups + g);
-            if (rows == 1) {
+            if (rows == 1 && groups <= 8) {
                 const svfloat32x4_t odd = svread_za32_f32_vg1x4(groups + g);
 #define COB_SUM(q) svadd_f32_x(lanes, svget4_f32(result, q), svget4_f32(odd, q))
                 result = svcreate4_f32(COB_SUM(0), COB_SUM(1), COB_SUM(2), COB_SUM(3));
@@ -786,11 +786,19 @@ COB_SME_INLINE void cob_sme_vector_rows(int rows, int n, int k, const float *a, 
                                         const float *b, int ldb, float *c,
                                         int ldc) __arm_streaming __arm_inout("za")
 {
+    /* Read B once for the entire row group. Use streaming loads and
+       prefetch once its footprint approaches the shared cache size. */
     const int prime = (size_t)n * k >= (size_t)3 * 1024 * 1024;
     for (int p = 0; p < k;) {
         const int chunk = 256;
         const int count = k - p < chunk ? k - p : chunk;
         int j = 0;
+        if (rows == 1) {
+            for (; n - j >= 1024; j += 1024) {
+                cob_sme_vector_tile(1, 16, 1024, count, a + p, lda, b + (size_t)p * ldb + j, ldb,
+                                    c + j, ldc, p == 0, prime);
+            }
+        }
         if (rows <= 2) {
             for (; n - j >= 512; j += 512) {
                 cob_sme_vector_tile(rows, 8, 512, count, a + p, lda, b + (size_t)p * ldb + j, ldb,
@@ -1546,6 +1554,7 @@ int cob_sgemm_sme_medium_wide(int m, int n, int k, const float *a, int lda,
 #include "../../src/cob_sme_pipeline.inc"
 #include "../../src/cob_sme_strassen.inc"
 #include "../../src/cob_sme_wide.inc"
+#include "../../src/cob_sme_fixed.inc"
 
 int cob_sgemm_sme_few_rows(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
                            float *c, int ldc)

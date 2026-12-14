@@ -79,6 +79,33 @@ static void check(int m, int n, int k)
     }
 }
 
+/* Force exact signed packing with a nontrivial last row, last column
+   and depth tail. All sums are binary fractions representable in FP32. */
+static void check_fixed_edges(int m, int n, int k)
+{
+    for (int left = 0; left < 2; ++left) {
+        struct storage a = allocate((size_t)m * k, left);
+        struct storage b = allocate((size_t)k * n, left);
+        struct storage c = allocate((size_t)m * n, left);
+        for (int i = 0; i < m; ++i)
+            for (int p = 0; p < k; ++p) a.data[i * k + p] = (123 + i % 6) / 128.f;
+        for (int p = 0; p < k; ++p)
+            for (int j = 0; j < n; ++j) b.data[p * n + j] = (-128 + j % 3) / 128.f;
+        for (int t = 0; t < m * n; ++t) c.data[t] = NAN;
+        cob_sgemm_rowmajor(m, n, k, a.data, k, b.data, n, c.data, n);
+        for (int i = 0; i < m; ++i)
+            for (int j = 0; j < n; ++j)
+                if (c.data[i * n + j] != k * (123 + i % 6) * (-128 + j % 3) / 16384.f) {
+                    fprintf(stderr, "Fixed-point edge mismatch at %d x %d x %d\n", m, n, k);
+                    exit(EXIT_FAILURE);
+                }
+        release(a);
+        release(b);
+        release(c);
+        ++cases;
+    }
+}
+
 static void *boundaries(void *unused)
 {
     (void)unused;
@@ -122,6 +149,22 @@ static void *boundaries(void *unused)
         check(m, 1, 1536 - m % 65);
     }
     check(3072, 1, 1024);
+    for (int d = 0; d < 64; ++d)
+        check_fixed_edges(128 + d % 16, 128 + d, 512 + (d * 17) % 64);
+    /* The prefix scan must mask the final vector at all three lengths. */
+    check(65, 123, 302);
+    check(65, 123, 320);
+    check(65, 123, 357);
+    /* Pipeline the short transpose into the final full row tile. */
+    for (int h = 1; h <= 16; ++h) {
+        check(16 + h, 99, 272 + h);
+        check(32 + h, 1088, 320 - h);
+    }
+    for (int n = 1023; n <= 1025; ++n) {
+        check(1, n, 1536);
+        check(1, n, 3072);
+        check(1, 2 * n, 4097);
+    }
     /* An odd number of panel swaps can leave the second buffer
        active at the next depth. Also exhaust the spare tiles used
        to prepare A when there are exactly ten full strips. */

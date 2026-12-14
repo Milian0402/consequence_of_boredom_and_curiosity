@@ -4241,6 +4241,9 @@ static inline enum cob_dot_pattern cob_sample_dots(int m, int n, int k,
        when the cosine is small. Track repeats amongst the previous two
        samples. Ignore zeros and leave the HK15 midpoint test unchanged. */
     const int check_repeats = check_depth && k >= 512;
+    /* Require more evidence in the longer sample. A few matching
+       magnitudes are common even in independent low-precision data. */
+    const int repeat_limit = depths == 64 ? 12 : 2;
     int repeats_b[16] = {0};
     double previous_b[16] = {0}, previous2_b[16] = {0};
     double rhs[64][16], norm_b[16] = {0}, abs_b[16] = {0};
@@ -4322,7 +4325,7 @@ static inline enum cob_dot_pattern cob_sample_dots(int m, int n, int k,
                The absolute sums are zero outside the long Apple check. */
             const int uniform = abs_a*abs_a > 0.92*depths*norm_a &&
                 abs_b[j]*abs_b[j] > 0.92*depths*norm_b[j];
-            const int repeated = repeats_a >= 2 && repeats_b[j] >= 2;
+            const int repeated = repeats_a >= repeat_limit && repeats_b[j] >= repeat_limit;
             if ((sq > 0.81*norms || uniform || repeated) && ++parallel == required)
                 return COB_DOTS_PARALLEL;
         }
@@ -4360,6 +4363,8 @@ extern int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
 extern int cob_sgemm_sme_wide(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc, int slab);
 
+extern int cob_sgemm_sme_fixed(int m, int n, int k, const float *a, int lda, const float *b,
+                               int ldb, float *c, int ldc, int group, float step_a, float step_b);
 extern int cob_sme_half_prefix(const float *b, size_t count);
 
 #include "cob_sme_accuracy.inc"
@@ -4475,6 +4480,9 @@ const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const f
 #endif
     if (cob_sme_check_depth(n, k)) {
         const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, k, b, n);
+        cob_sme_fixed_format fmt;
+        if (cob_sme_fixed_candidate(m, n, k, a, k, b, n, pattern, &fmt))
+            return fmt.group == 4 ? "sme_int8_candidate" : "sme_int16_candidate";
         if (pattern == COB_DOTS_PARALLEL) return "sme_wide_guard";
         if (pattern == COB_DOTS_SPARSE) return "sme_sparse_guard";
         if (pattern == COB_DOTS_COHERENT && (k > 512 || m <= 16 || n == 1))
@@ -4691,8 +4699,14 @@ void cob_sgemm_rowmajor_base(
         !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, a, (size_t)(m-1)*lda+k) &&
         !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, b, (size_t)(k-1)*ldb+n)) {
         const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, lda, b, ldb);
+        cob_sme_fixed_format fmt;
+        if (cob_sme_fixed_candidate(m, n, k, a, lda, b, ldb, pattern, &fmt) &&
+            cob_sgemm_sme_fixed(m, n, k, a, lda, b, ldb, c, ldc, fmt.group, fmt.left, fmt.right))
+            return;
         if (cob_sme_coherent_product(m, n, k, a, lda, b, ldb, c, ldc, pattern)) return;
-        if (k >= COB_SME_RESULT_DEPTH) {
+        /* On small outputs a single high-magnitude pair can dominate
+           the error even at moderate depth. */
+        if (k >= COB_SME_RESULT_DEPTH || (k >= 1536 && n > 4 && (size_t)m * n <= 16384)) {
             cob_sgemm_ordinary(m, n, k, a, lda, b, ldb, c, ldc);
             cob_sme_check_large(m, n, k, a, lda, b, ldb, c, ldc);
             return;
