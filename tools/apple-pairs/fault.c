@@ -9,7 +9,7 @@
 #include <sys/sysctl.h>
 
 static int reject_at, attempts, failures;
-enum { REJECT_ALL = -1, REJECT_FIRST_AND_FOURTH = -2, REJECT_INDEX = -3 };
+enum { REJECT_ALL = -1, REJECT_FIRST_AND_FOURTH = -2, REJECT_INDEX = -3, REJECT_COLUMNS = -4 };
 static size_t first_request;
 
 static int reject(size_t size)
@@ -24,12 +24,16 @@ static int reject(size_t size)
     return 0;
 }
 
-/* Count the optional sign index separately from the packing and
+/* Count the optional indices separately from the packing and
    accumulation buffers, which have their own failure sequence. */
+enum { PATCH_COLUMNS = 270 };
 static int index_rejections;
 void *test_malloc(size_t size)
 {
-    if (reject_at == REJECT_INDEX || reject_at == REJECT_ALL) {
+    /* Only the saved column keys are optional in each ratio probe on
+       the patch below. Keep its separate sign index available. */
+    if (reject_at == REJECT_INDEX || reject_at == REJECT_ALL ||
+        (reject_at == REJECT_COLUMNS && size == 3 * PATCH_COLUMNS * sizeof(uint16_t))) {
         ++index_rejections;
         return NULL;
     }
@@ -138,7 +142,7 @@ static int product(int m, int n, int k, enum input kind, int fail)
    allocation failure must not disturb the completed tiles or padding. */
 static int patch(int fail)
 {
-    enum { m = 145, n = 270, k = 4097, lda = k + 1, ldb = n + 3, ldc = n + 5 };
+    enum { m = 145, n = PATCH_COLUMNS, k = 4097, lda = k + 1, ldb = n + 3, ldc = n + 5 };
     float *a = malloc(m * lda * sizeof(*a));
     float *b = malloc(k * ldb * sizeof(*b));
     float *c = malloc(m * ldc * sizeof(*c));
@@ -176,6 +180,7 @@ static int patch(int fail)
     free(a);
     free(b);
     free(c);
+    if (fail == REJECT_COLUMNS) return index_rejections == 2 && !failures && !bad;
     if (fail == REJECT_INDEX || fail == REJECT_ALL)
         return index_rejections == 1 && (fail == REJECT_INDEX || failures) && !bad;
     return attempts >= 4 && (!fail || failures) && !bad;
@@ -325,6 +330,7 @@ int main(void)
     }
     ok &= patch(0);
     ok &= patch(3);
+    ok &= patch(REJECT_COLUMNS);
     ok &= patch(REJECT_INDEX);
     ok &= patch(REJECT_ALL);
     ok &= packed(0);

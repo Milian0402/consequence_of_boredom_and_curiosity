@@ -851,11 +851,28 @@ int main(void)
     if (!check_sign_gaps(0, 376, 564, 17) || !check_sign_gaps(1, 376, 564, 17) ||
         !check_sign_gaps(1, 264, 550, 56))
         return EXIT_FAILURE;
-    if (!check_reciprocal(17, 63, 875, 0, NO_GAP) || !check_reciprocal(17, 63, 1319, 0, LONG_GAP) ||
-        !check_reciprocal(17, 63, 1152, 0, PERIODIC_GAPS) ||
-        !check_reciprocal(45, 40, 1280, 3, PERIODIC_GAPS) ||
-        !check_reciprocal(1027, 19, 1984, 1, NO_GAP))
-        return EXIT_FAILURE;
+    const struct {
+        int m, n, k, pad;
+        enum gap gaps;
+    } reciprocal[] = {
+        {17, 63, 875, 0, NO_GAP},
+        {17, 63, 1319, 0, LONG_GAP},
+        {17, 63, 1152, 0, PERIODIC_GAPS},
+        {45, 40, 1280, 3, PERIODIC_GAPS},
+        {1027, 19, 1984, 1, NO_GAP},
+        /* Local and extended indices, saved column keys, the last slot
+           of a full chunk and a short final chunk. */
+        {256, 317, 1947, 3, NO_GAP},
+        {257, 191, 1947, 0, NO_GAP},
+        {1024, 256, 1984, 1, NO_GAP},
+        {1025, 318, 1984, 0, LONG_GAP},
+        {1027, 319, 1910, 5, PERIODIC_GAPS},
+    };
+    const size_t probes = sizeof(reciprocal) / sizeof(*reciprocal);
+    for (size_t t = 0; t < probes; ++t)
+        if (!check_reciprocal(reciprocal[t].m, reciprocal[t].n, reciprocal[t].k, reciprocal[t].pad,
+                              reciprocal[t].gaps))
+            return EXIT_FAILURE;
     if (!check_banks(1, 512) || !check_banks(1, 513) || !check_banks(5, 6145))
         return EXIT_FAILURE;
     const int boundaries[] = {1087, 1088, 1089, 1920, 2047, 2048, 2049};
@@ -1117,6 +1134,6 @@ int main(void)
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
     printf("Apple pipeline passed %zu cases\n",
-           count * 2 + 131 + fixed + sign_cases + 3 * reductions);
+           count * 2 + 126 + probes + fixed + sign_cases + 3 * reductions);
     return EXIT_SUCCESS;
 }
