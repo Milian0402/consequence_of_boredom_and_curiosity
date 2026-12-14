@@ -775,8 +775,8 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_direct_rows(
    the next 16 rows into the space at the front of A. */
 COB_SME_INLINE void cob_sme_first_rows(size_t n, size_t k, const float *a, size_t lda,
                                        const float *b, size_t ldb, float *c, size_t ldc, float *ap,
-                                       float *bp, size_t kc, bool first,
-                                       bool stream) __arm_streaming __arm_inout("za")
+                                       float *bp, size_t kc, bool first, bool stream,
+                                       bool split_edge) __arm_streaming __arm_inout("za")
 {
     _Alignas(64) float scratch[16 * 64];
     cob_sme_first_pair(64, k, a, lda, b, ldb, c, ldc, ap, bp, kc, stream, first, scratch);
@@ -797,6 +797,19 @@ COB_SME_INLINE void cob_sme_first_rows(size_t n, size_t k, const float *a, size_
         if (future && copied < k)
             cob_sme_pack_columns(b + j + 64 + copied * ldb, ldb, k - copied, future,
                                  active + kc * 64 + copied * 64, 64 * kc);
+        /* Keep the same four partial sums as the direct kernel on
+           the short final strip. Since no full tile remains to pack
+           the next 16 rows, transpose those rows here. */
+        if (split_edge && width <= 2) {
+            for (size_t row = 0; row < 64; row += 16) {
+                svzero_za();
+                cob_sme_last_strip(k, ap + row * kc, active, 64, c + row * ldc + j, ldc, 16, width,
+                                   1, !first);
+            }
+            for (size_t p = 0; p < k; p += 16)
+                cob_sme_transpose(ap + p * 16, a + 64 * lda + p, lda, svwhilelt_b32_u64(p, k));
+            return;
+        }
         for (size_t row = start; row < 64; row += 16) {
             float *left = ap + row * kc;
             svzero_za();
@@ -827,14 +840,14 @@ COB_SME_INLINE void cob_sme_first_rows(size_t n, size_t k, const float *a, size_
    short reductions the first output row panel also packs B. */
 __arm_locally_streaming __arm_new("za") static int cob_sme_resident(
     size_t m, size_t n, size_t k, const float *a, size_t lda, const float *b, size_t ldb, float *c,
-    size_t ldc, float *ap, size_t kc, bool first, bool stream)
+    size_t ldc, float *ap, size_t kc, bool first, bool stream, bool split_edge)
 {
     if (svcntsw() != 16) return 0;
     const bool begin = m >= 80 && n >= 256 && k >= 192;
     const size_t initial = begin ? 64 : k <= 768 ? 16 : 0;
     float *bp = ap + (begin ? 64 : 32) * kc;
     if (begin) {
-        cob_sme_first_rows(n, k, a, lda, b, ldb, c, ldc, ap, bp, kc, first, stream);
+        cob_sme_first_rows(n, k, a, lda, b, ldb, c, ldc, ap, bp, kc, first, stream, split_edge);
     } else {
         for (size_t r = 0; r <= initial; r += 16)
             for (size_t p = 0; p < k; p += 16)
@@ -905,6 +918,18 @@ static int cob_sme_resident_b(int m, int n, int k, const float *a, int lda, cons
     const size_t prefix = m >= 80 && nc >= 256 && kc >= 192 ? 64 : 32;
     float *workspace = aligned_alloc(128, (prefix + nc) * kc * sizeof(float));
     if (!workspace) return 0;
+    const bool direct_edges = parts == 1 && cob_sme_near_stride(m, n, k, ldb);
+    const int extra = m % 16;
+    if (direct_edges && extra && extra <= 3) {
+        /* Use the original slab lengths across the entire width,
+           even when the packed interior needs several stripes. */
+        m -= extra;
+        if (!cob_sme_few_wide(extra, n, k, a + (size_t)m * lda, lda, b, ldb, c + (size_t)m * ldc,
+                              ldc, 0)) {
+            free(workspace);
+            return 0;
+        }
+    }
     int ok = 1;
     for (size_t j = 0; j < (size_t)n;) {
         size_t width = min_size(nc, n - j);
@@ -913,7 +938,7 @@ static int cob_sme_resident_b(int m, int n, int k, const float *a, int lda, cons
         for (size_t t = 0; t < (size_t)k; t += kc) {
             const size_t depth = min_size(kc, k - t);
             ok = cob_sme_resident(m, width, depth, a + t, lda, b + t * ldb + j, ldb, c + j, ldc,
-                                  workspace, kc, t == 0, parts == 1 && k <= 1024);
+                                  workspace, kc, t == 0, parts == 1 && k <= 1024, direct_edges);
             if (!ok) break;
         }
         if (!ok) break;

@@ -16,6 +16,9 @@ extern int cob_sgemm_sme_fused_tiles(int, int, int, const float *, int, const fl
 extern int cob_sgemm_sme_fixed(int, int, int, const float *, int, const float *, int, float *,
                                int, int, float, float);
 
+extern int cob_sgemm_sme_classical(int, int, int, const float *, int, const float *, int, float *,
+                                   int, int);
+
 extern int cob_sme_gram(size_t, size_t, const float *, size_t, const float *, size_t, float *,
                         size_t, double *);
 
@@ -349,6 +352,55 @@ static int check_periodic_column(int kind)
         for (int j = 0; j < n; ++j)
             if (!(fabs(c[i * n + j] - ref[j != 0]) <= .002)) ok = 0;
     if (!ok) fprintf(stderr, "Periodic case %d got %.9g, expected %.9g\n", kind, c[0], ref[0]);
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
+/* Once a sum reaches 256, adding 1 - 2^-16 to an integer ties
+   upward. A single chain misses this case by 195 / 65536. Test the
+   actual packed kernel even if the public input check widens the dot. */
+static int check_edge_ties(int m, int n, int bottom)
+{
+    ++cases_run;
+    enum { k = 511 };
+    float *a = matrix((size_t)m * k);
+    float *b = matrix((size_t)n * k);
+    float *c = matrix((size_t)m * n);
+    double sums[2] = {0};
+    for (int i = 0; i < m; ++i) {
+        const float x = bottom && i < m - m % 16 ? .125f : 1.f;
+        for (int p = 0; p < k; ++p) a[(size_t)i * k + p] = x;
+    }
+    for (int p = 0; p < k; ++p) {
+        const float r = .5f + (p % 8) * .0625f;
+        const int gap = p < 32 || (p >= 113 && p < 121) || (p >= 354 && p < 362) || p >= k - 8;
+        const float plain = ((p + 1) / 32) % 2 ? -r : r;
+        const float edge = gap ? r : p < 300 ? 1.f : 1.f - 0x1p-16f;
+        sums[0] += plain;
+        sums[1] += edge;
+        for (int j = 0; j < n; ++j) b[(size_t)p * n + j] = j == n - 1 ? edge : plain;
+    }
+    int ok = cob_sgemm_sme_classical(m, n, k, a, k, b, n, c, n, 2048);
+    for (int pass = 0; pass < 2 && ok; ++pass) {
+        if (pass) {
+            for (size_t t = 0; t < (size_t)m * n; ++t) c[t] = NAN;
+            cob_sgemm_rowmajor(m, n, k, a, k, b, n, c, n);
+        }
+        for (int i = 0; i < m && ok; ++i) {
+            for (int j = 0; j < n; ++j) {
+                double expected = sums[j == n - 1] * a[(size_t)i * k];
+                if (!(fabs(c[(size_t)i * n + j] - expected) <= .002)) {
+                    fprintf(stderr, "Rounding on %d by %d edge at (%d,%d), pass %d\n", m, n, i, j,
+                            pass);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        ok = ok && intact(a, (size_t)m * k) && intact(b, (size_t)n * k) && intact(c, (size_t)m * n);
+    }
     free(a - guard);
     free(b - guard);
     free(c - guard);
@@ -982,6 +1034,10 @@ int main(void)
         !check(399, 514, 768, 0, MIXED) || !check(400, 515, 768, 0, MIXED) ||
         !check(401, 1023, 511, 0, MIXED) || !check(402, 1025, 512, 1, MIXED) ||
         !check(403, 1537, 385, 0, MIXED) || !check(404, 2050, 389, 0, MIXED))
+        return EXIT_FAILURE;
+    if (!check_edge_ties(384, 513, 0) || !check_edge_ties(400, 514, 0) ||
+        !check_edge_ties(385, 510, 1) || !check_edge_ties(386, 1023, 1) ||
+        !check_edge_ties(387, 1535, 1) || !check_edge_ties(385, 2049, 0))
         return EXIT_FAILURE;
     /* Cross each split of the compact dot kernels, including the
        last full slab and its first incomplete successor. */

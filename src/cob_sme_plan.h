@@ -81,6 +81,16 @@ static inline int cob_sme_strip_width(int m, int n, int k)
     return 256;
 }
 
+/* Near a multiple of 512 floats, successive rows of B drift
+   through cache sets slowly. Pack once when enough full row
+   tiles would otherwise reload the same columns. Leave exactly
+   aligned inputs on the existing packed-panel paths. */
+static inline int cob_sme_near_stride(int m, int n, int k, int ldb)
+{
+    return m >= 384 && n >= 510 && n <= 2050 && ldb == n && k >= 384 && k <= 768 && n % 512 &&
+           (n + 2) % 512 <= 4;
+}
+
 static inline enum cob_sme_plan cob_sme_classical_plan(int m, int n, int k, int ldb, int max_depth)
 {
     /* On a wide, shallow product, packing a wider stripe once avoids
@@ -97,14 +107,8 @@ static inline enum cob_sme_plan cob_sme_classical_plan(int m, int n, int k, int 
     if (m >= 17 && m <= 256 && n > 3 * m && n <= 2048 && n == ldb && !(n % 512) &&
         k > 192 && k <= 768 && (size_t)n * k <= (size_t)(m <= 64 ? 1536 : 1024) * 1024)
         return COB_SME_DIRECT;
-    /* Near a multiple of 512 floats, successive rows of B drift
-       through cache sets slowly. Pack once when enough full row
-       tiles would otherwise reload the same columns. Leave exactly
-       aligned inputs on the existing packed-panel paths. */
-    if (m >= 384 && n >= 510 && n <= 2050 && ldb == n && k >= 384 && k <= 768 &&
-        k <= max_depth && n % 512 && (n + 2) % 512 <= 4)
-        return COB_SME_RESIDENT;
     if (cob_sme_mid_panel(m, n, k)) return COB_SME_COLUMNS;
+    if (k <= max_depth && cob_sme_near_stride(m, n, k, ldb)) return COB_SME_RESIDENT;
     /* The direct transpose holds 768 depth elements. For a wider
        output the second pass over C costs more than packing B once. */
     if (m >= 256 && n > 512 && n <= 2304 && k > 768 && k <= 1152 && k <= max_depth)
