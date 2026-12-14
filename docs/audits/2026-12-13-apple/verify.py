@@ -254,6 +254,14 @@ def geometry():
     duplicates = {"tiny": 3, "blocks": 2, "general": 6}
     count_new = sum(without_development_matches("geometry", p, duplicates.get(p, 0)) for p in sizes)
     check(count_new == 481, "geometry inventory")
+    # Count decisions only. The panels differ in workload and rival set.
+    known = development()
+    fresh = [r for p in sizes for r in read(f"geometry/{p}.csv") if key_part(r) not in known]
+    current = sum(float(r["speed"]) > 1 for r in fresh)
+    initial = sum(float(r["base_speed"]) > 1 for r in fresh)
+    stable = sum(all(float(r[f"speed_{s}"]) > 1 for s in seeds) for r in fresh)
+    check((current, initial, stable) == (427, 345, 418), "geometry decisions")
+    print(f"Fresh leads {current}/{count_new}, earlier {initial}, on every seed {stable}")
     check(len(seen) == 492 and len(seen & previous) == 3, "geometry overlap")
     return count
 
@@ -556,6 +564,7 @@ if __name__ == "__main__":
     print(sum(panel(p, "next") for p in PANELS[:3]), "follow-up batches")
     combined("next")
     initial_overlap()
+    print(geometry(), "geometry batches")
     accuracy("stress")
     accuracy("depths")
     initial = rounding("rounding-initial", ["base", "cob"])

@@ -46,6 +46,34 @@ The [first December run](rank/unseen.csv) lost both 112-row cases below to OpenB
 | 65 × 487 × 12347 | 731.15 | 601.55 | MaxMulSK | 735.70 | 1.221× |
 | 9147 × 381 × 2173 | 8,994.96 | 8,170.90 | xsmm | 8,605.44 | 1.052× |
 
+## Testing new dimensions
+
+The [geometry study](../../../tools/apple-pairs/geometry.md) ran all 492 sizes with four independent input seeds. COB at `6617064` led **438/492**. Of these sizes, 481 had no exact match in the [development logs](#overlap-checks). COB led **427/481**, up from **345/481** with the first December build (`8dd7d09`). It led **418** on all four seeds and **384** by more than 5%. All timed products passed. The largest absolute error for COB was 0.000298.
+
+The two large groups, `fringe` and `blocks`, compare both builds to MaxMulSK and OpenBLAS. The other five add MpGEMM, Apple Accelerate CBLAS, KleidiAI fixed and either cached LIBXSMM (tiny) or Eigen. This test has fewer rivals than the 90-shape ranking. It also gives tiny products 197 of the 481 decisions. The table keeps throughput comparisons within each group.
+
+Only **All leads** includes previously measured dimensions. All other columns exclude them. The **All seeds** column counts leads that held for each of the four seeds. Both relative speed columns use geometric means. Values above one favor the follow-up.
+
+| Group | All leads | Earlier leads | Follow-up leads | All seeds | vs best rival | vs earlier COB | Worst vs rival |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [tiny](geometry/tiny.csv) | 195/200 | 133/197 | 192/197 | 190 | 1.878× | 1.646× | 0.535× |
+| [thin](geometry/thin.csv) | 55/72 | 43/72 | 55/72 | 52 | 1.344× | 1.256× | 0.666× |
+| [fringe](geometry/fringe.csv) | 30/32 | 27/32 | 30/32 | 30 | 1.066× | 1.022× | 0.980× |
+| [blocks](geometry/blocks.csv) | 16/16 | 14/14 | 14/14 | 14 | 1.193× | 0.992× | 1.159× |
+| [long](geometry/long.csv) | 55/64 | 52/64 | 55/64 | 55 | 1.124× | 1.025× | 0.853× |
+| [medium](geometry/medium.csv) | 52/72 | 53/72 | 52/72 | 49 | 1.050× | 1.008× | 0.841× |
+| [general](geometry/general.csv) | 35/36 | 23/30 | 29/30 | 28 | 1.132× | 1.023× | 0.915× |
+
+The clearest improvements came on very small products and those with few output rows. The earlier build remained 0.8% faster on the large aligned sizes. The medium group gained 0.8% in throughput but lost one lead. Three examples illustrate the remaining gaps.
+
+| M × N × K | COB | Fastest rival | Rival time |
+|---|---:|---|---:|
+| 57 × 8 × 12 | 0.218 µs | OpenBLAS | 0.117 µs |
+| 1 × 640 × 5248 | 41.60 µs | Accelerate | 28.75 µs |
+| 22 × 421 × 28593 | 991.39 µs | MaxMulSK | 846.85 µs |
+
+Of the 54 losses, 19 were to OpenBLAS, 14 to Accelerate, 12 to MaxMulSK, four to cached LIBXSMM, three to MpGEMM and two to Eigen. Using caller CPU time instead of elapsed time changed one decision. On 48 × 1088 × 1664, COB scored 0.9988× by elapsed time and 1.0002× by caller CPU time.
+
 ## Accuracy outside the ranking
 
 The largest absolute error for COB across the 90 timed shapes was 0.000280 or less. The [six additional suites](README.md#additional-accuracy-checks-on-the-follow-up-build) covered 326,807 deliberately varied products. In them, build `6617064` stayed below 0.002.
@@ -80,6 +108,7 @@ From the repository root, the main offline check needs only Python’s standard 
 ```sh
 audit=docs/audits/2026-12-13-apple
 python3 "$audit/verify.py"
+python3 tools/apple-pairs/recheck.py "$audit/geometry"
 python3 "$audit/timing.py" "$audit/next" public unseen edges --per-seed
 for panel in public unseen edges; do
     python3 tools/apple-rank/score.py "$panel" "$audit/next"

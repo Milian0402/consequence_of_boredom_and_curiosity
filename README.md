@@ -12,6 +12,8 @@ The test times the full call on compact, signed random FP32 matrices, including 
 
 [Results and replay](docs/audits/2026-12-13-apple/follow-up.md) · [35 public shapes](docs/audits/2026-12-13-apple/next/public.csv) · [35 additional shapes](docs/audits/2026-12-13-apple/next/unseen.csv) · [20 uneven sizes](docs/audits/2026-12-13-apple/next/edges.csv) · [Kernel design](docs/kernels.md)
 
+On [481 additional sizes](docs/audits/2026-12-13-apple/follow-up.md#testing-new-dimensions) with no match in the recorded development runs, COB led **427**, up from 345 for the first December build. Each size had two or six external rivals. Most losses came on medium products and those with very few rows.
+
 All timed results met the 0.002 maximum absolute error cutoff against double precision. A [separate stress test](docs/audits/2026-12-13-apple/follow-up.md#accuracy-outside-the-ranking) found larger errors in this build when isolated parts of a long dot product nearly cancel.
 
 Results vary with the hardware and inputs. In an earlier Linux Neoverse N2 comparison, standalone COB led two of eight tested layouts and COB with sequential OpenBLAS led two more. [Earlier Apple tests](docs/audits/2026-11-25-ranking/earlier/README.md) · [Linux results](docs/audits/2026-11-25-ranking/bf16-components/README.md)
