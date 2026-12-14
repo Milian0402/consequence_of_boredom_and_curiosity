@@ -965,6 +965,14 @@ int main(void)
         !check(64, 2048, 768, 0, MIXED) || !check(65, 2048, 768, 0, MIXED) ||
         !check(129, 1536, 682, 0, MIXED) || !check(129, 1536, 683, 0, MIXED))
         return EXIT_FAILURE;
+    /* A compact stride can meet a cache boundary partway through
+       a panel. Include both ends of the packed range and its neighbors. */
+    if (!check(383, 511, 384, 0, MIXED) || !check(384, 510, 384, 0, MIXED) ||
+        !check(385, 513, 383, 0, MIXED) || !check(385, 513, 385, 0, MIXED) ||
+        !check(399, 514, 768, 0, MIXED) || !check(400, 515, 768, 0, MIXED) ||
+        !check(401, 1023, 511, 0, MIXED) || !check(402, 1025, 512, 1, MIXED) ||
+        !check(403, 1537, 385, 0, MIXED) || !check(404, 2050, 389, 0, MIXED))
+        return EXIT_FAILURE;
     /* Cross each split of the compact dot kernels, including the
        last full slab and its first incomplete successor. */
     const int short_dots[] = {301, 302, 1088, 1089, 2048, 2049, 3072, 3073, 3584, 3585, 4096,

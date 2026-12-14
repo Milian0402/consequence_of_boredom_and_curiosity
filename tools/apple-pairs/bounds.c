@@ -355,6 +355,11 @@ static void *boundaries(void *unused)
     check(64, 2048, 768);
     check(65, 2048, 512);
     check(129, 1536, 682);
+    check(384, 510, 384);
+    check(385, 513, 513);
+    check(401, 1023, 768);
+    check(402, 1538, 392);
+    check(403, 2049, 401);
     check(35, 700, 2048);
     check(35, 1500, 2560);
     check(34, 1537, 2179);
