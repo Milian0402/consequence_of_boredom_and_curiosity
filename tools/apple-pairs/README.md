@@ -139,10 +139,21 @@ cc -std=c11 -O3 -D_DARWIN_C_SOURCE -Iinclude tools/apple-pairs/bounds.c build/fo
 (cd build/followup && ../bounds)
 ```
 
-The [isolated block test](windows.py) keeps only portions of a pair of strongly related vectors. It checks the deliberately affected entry against a double-precision sum of exact FP32 products using `math.fsum`. The transpose cases also check the symmetric entry and the two corresponding diagonal entries. The command exits with an error if the requested build exceeds 0.002 in any case. For `6617064` the expected count is 234 failures out of 6,426. Use a single-threaded NumPy configuration throughout.
+The [isolated block tests](windows.py) keep portions of a pair of strongly related vectors. In each product they check the affected entry against a double-precision sum of exact FP32 products using `math.fsum`. The transpose cases also check the symmetric entry and both modified diagonal entries. The driver checks every output for finiteness. It exits with an error if the requested build exceeds 0.002 in any case. Use a single-threaded NumPy configuration throughout.
+
+| Suite | Structure | Products | Failures on `6617064` |
+| --- | --- | ---: | ---: |
+| blocks | Prefixes, suffixes and separated blocks | 6,426 | 234 |
+| islands | Interior runs, holes and interruptions | 9,660 | 325 |
+| skinny | One row or column through the matrix kernel transitions | 7,392 | 236 |
+| partial | Reduced amplitudes and shifted runs of varying lengths | 13,320 | 221 |
 
 ```sh
-python3 tools/apple-pairs/windows.py build/followup >build/windows.csv
+export VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+for suite in blocks islands skinny partial
+do
+    python3 tools/apple-pairs/windows.py build/followup --suite "$suite" >"build/$suite.csv"
+done
 ```
 
 ## Instruction throughput
