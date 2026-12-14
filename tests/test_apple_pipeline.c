@@ -949,6 +949,16 @@ int main(void)
                 return EXIT_FAILURE;
         }
     }
+    /* Both candidate depths for a nonuniform row. A dense final
+       row can exceed the budget after many small rows have passed. */
+    const int varying[] = {1185, 1359, 1360, 1361, 1537, 1664, 1665, 2049,
+                           2351, 2352, 2353, 2751, 2752, 2753};
+    for (size_t t = 0; t < sizeof(varying) / sizeof(*varying); ++t) {
+        const int k = varying[t];
+        if (!check(1, 1031, k, 1, MIXED) || !check(3, 127, k, 0, MIXED) ||
+            !check(13, 513, k, 1, MIXED) || !check_reciprocal(7, 512, k, t % 2, LONG_GAP))
+            return EXIT_FAILURE;
+    }
     /* Direct reads of compact B around the panel capacity limits. */
     if (!check(17, 512, 193, 0, MIXED) || !check(170, 512, 768, 0, MIXED) ||
         !check(171, 512, 768, 0, MIXED) || !check(256, 1024, 767, 0, MIXED) ||

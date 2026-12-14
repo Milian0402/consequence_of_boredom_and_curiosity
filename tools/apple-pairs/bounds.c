@@ -341,6 +341,12 @@ static void *boundaries(void *unused)
         check(m, 127, 2048);
         check(m, 193, 769);
     }
+    check(1, 107, 2351);
+    check(2, 323, 2352);
+    check(4, 271, 2353);
+    check(5, 512, 2369);
+    check(14, 513, 2751);
+    check(16, 512, 2752);
     check(1, 1025, 1600);
     check(2, 513, 1601);
     check(4, 511, 2048);

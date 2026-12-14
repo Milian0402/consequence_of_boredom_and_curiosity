@@ -68,6 +68,36 @@ def row_bound(terms, depth, scale):
     return total / scale
 
 
+def row_budget():
+    """Check the padding and integer ranges in cob_sme_certify_rows."""
+    # At most 15 binary32 adds sum the absolute values in a group.
+    # A multiple of 2^-8 obtained by truncating and then adding two
+    # units therefore exceeds the exact group mass by more than the
+    # entire permitted rounding error of a dot product.
+    margin = Fraction(1, 256) - 15 * error(16)
+    limit = (1 << 33) // 500
+    if not Fraction(limit, 1 << 33) <= Fraction(1, 500) < margin:
+        raise ValueError("the row mass does not cover prior rounding")
+    # Every fraction of the exact dot, including an odd or even bank,
+    # is bounded by the mass of A through the end of its group. Even
+    # after adding all previous errors it lies strictly below the
+    # corresponding padded bound. Round an intermediate at most once
+    # per term, once per pair of banks and once per combined slab.
+    # With a mass bound P in units of 2^-8 the cost of each such
+    # rounding is at most 2^bit_length(P) units of 2^-33. All costs
+    # are positive, so this gives an induction for any accepted row.
+    for depth in (64, 96):
+        units = 16 * 256 + 2
+        part = (depth // 16) * units
+        prefix = (2752 // 16) * units
+        # The previous slab passed. Even the most expensive next slab
+        # must fit before the comparison, and both shifts must be valid.
+        worst = limit + (depth + 1) * (1 << part.bit_length()) + (1 << prefix.bit_length())
+        if not (0 < part <= prefix < 2**31 and worst < 2**32):
+            raise ValueError("row budget overflow")
+    return Fraction(limit, 1 << 33)
+
+
 def narrow_bound(depth, parts, scale):
     """One to four compact columns, with each slab rounded to binary32."""
     # The first slab overwrites C. Subsequent slabs add to C in order.
@@ -130,6 +160,7 @@ def main():
         costs.append(cost)
     print(f"Linear FMA with half-sized prefix, 302 <= K <= 408, "
           f"absolute error <= {float(max(costs))!r}")
+    print(f"Certified row slabs, absolute error <= {float(row_budget())!r}")
     for terms, depth, scale in (
         (512, 192, 1), (752, 128, 1), (848, 96, 1), (1184, 64, 1),
         (768, 256, 2), (928, 192, 2), (1408, 128, 2), (1600, 96, 2), (2048, 64, 2),

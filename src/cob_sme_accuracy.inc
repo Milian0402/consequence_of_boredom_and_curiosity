@@ -427,14 +427,66 @@ static inline int cob_sme_half_input(const float *b, size_t count, int columns)
 }
 
 #if defined(COB_USE_SKINNY_GEMM) && defined(COB_USE_SME_FEW_ROWS)
+/* Allow a larger reduction when the actual row magnitudes keep
+   the same error bound. Count mass in units of 2^-8 and roundoff in
+   units of 2^-33. A positive mass strictly below 2^p has rounding
+   error at most 2^(p-25). Use the next power even on exact ties. */
+static inline unsigned cob_sme_row_cost(unsigned mass)
+{
+    return 1u << (32 - __builtin_clz(mass));
+}
+
+/* Assume unit-bounded operands and round-to-nearest as above. The
+   mass of every prefix of A bounds the corresponding dot prefix,
+   including any subset accumulated by an odd or even bank. */
+static int cob_sme_certify_rows(int m, int k, const float *a, int lda, int depth)
+{
+    const unsigned limit = (1ULL << 33) / 500;
+    for (int i = 0; i < m; ++i) {
+        const float *row = a + (size_t)i * lda;
+        unsigned budget = 0, prefix = 0;
+        for (int p = 0; p < k; p += depth) {
+            unsigned part = 0;
+            const int end = p + depth < k ? p + depth : k;
+#pragma clang loop unroll_count(6)
+            for (int q = p; q < end; q += 16) {
+                unsigned units = 16 * 256 + 2;
+                if (q + 16 <= end) {
+                    const float32x4x4_t v = vld1q_f32_x4(row + q);
+                    const float32x4_t x = vaddq_f32(vabsq_f32(v.val[0]), vabsq_f32(v.val[1]));
+                    const float32x4_t y = vaddq_f32(vabsq_f32(v.val[2]), vabsq_f32(v.val[3]));
+                    const float mass = vaddvq_f32(vaddq_f32(x, y));
+                    if (!(mass <= 16.f)) return 0;
+                    /* Two extra units cover truncation, rounding the
+                       16 magnitudes and all earlier dot roundoff. */
+                    units = (unsigned)(mass * 256.f) + 2;
+                }
+                part += units;
+                budget += 16 * cob_sme_row_cost(part);
+            }
+            if (m == 1) budget += cob_sme_row_cost(part);
+            prefix += part;
+            if (p) budget += cob_sme_row_cost(prefix);
+            if (budget > limit) return 0;
+        }
+    }
+    return depth;
+}
+
 /* For wide products a short slab can cost less than the tests for
    correlated inputs. With |A|, |B| <= 1, each cap bounds the sum of
    all FMA and combination errors. See tools/apple-pairs/chains.py. */
 static int cob_sme_row_depth(int m, int n, int k, const float *a, int lda)
 {
-    if (m > COB_SKINNY_GEMM_MAX_ROWS || n <= 64 || k < 512 || k > 2048 ||
+    if (m > COB_SKINNY_GEMM_MAX_ROWS || n <= 64 || k < 512 || k > 2752 ||
         (m <= 4 && k <= 1536))
         return 0;
+    if (k > 2048) {
+        /* Only try the longer case if the first values are small.
+           The bound still covers every row, including its final group. */
+        if ((m >= 5 && n < 512) || vmaxvq_f32(vabsq_f32(vld1q_f32(a))) > .5f) return 0;
+        return cob_sme_certify_rows(m, k, a, lda, k <= 2352 ? 96 : 64);
+    }
     const int half = lda == k ? cob_sme_half_input(a, (size_t)m * k, k)
                               : cob_sme_peak_below(a, m, k, lda, 0x1.000002p-1f);
     if (half) {
@@ -448,7 +500,8 @@ static int cob_sme_row_depth(int m, int n, int k, const float *a, int lda)
     if (k <= 752) return 128;
     if (k <= 848) return 96;
     if (k <= 1184) return 64;
-    return 0;
+    if (k > 1664) return 0;
+    return cob_sme_certify_rows(m, k, a, lda, k <= 1360 ? 96 : 64);
 }
 #endif
 
