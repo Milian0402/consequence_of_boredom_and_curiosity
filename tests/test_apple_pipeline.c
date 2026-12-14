@@ -1046,6 +1046,17 @@ int main(void)
     if (!check(7, 65, 513, 0, MIXED) || !check(8, 64, 513, 1, MIXED) ||
         !check(16, 513, 511, 0, MIXED))
         return EXIT_FAILURE;
+    /* Finish the last one, two or three bands, with depth tails of
+       all four lengths and both overwrites and additions to C. */
+    const int edges[] = {1, 15, 16, 17, 31, 32, 33, 47, 48, 49};
+    for (size_t t = 0; t < sizeof(edges) / sizeof(*edges); ++t) {
+        for (int extra = 0; extra < 4; ++extra) {
+            if (!check(5, 64 + edges[t], 192 + extra, extra & 1, MIXED) ||
+                !check(11, 128 + edges[t], 512 + extra, (extra + 1) & 1, HALFWAY) ||
+                !check(16, 512 + edges[t], 1024 + extra, extra & 1, HALF_ROW))
+                return EXIT_FAILURE;
+        }
+    }
     /* Direct reads of compact B around the panel capacity limits. */
     if (!check(17, 512, 193, 0, MIXED) || !check(170, 512, 768, 0, MIXED) ||
         !check(171, 512, 768, 0, MIXED) || !check(256, 1024, 767, 0, MIXED) ||

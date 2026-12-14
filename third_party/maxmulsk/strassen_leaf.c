@@ -891,8 +891,31 @@ COB_SME_INLINE void cob_sme_pack_short_a(int m, int count, const float *a, int l
     }
 }
 
+/* Preserve one FMA chain per output on the right edge. Each call
+   has a constant band count. The final one or two bands also need
+   fewer loads. Skip the prefetch at this edge. */
+COB_SME_INLINE void cob_sme_short_step(svfloat32_t av, const float *row, svcount_t columns,
+                                       int width, unsigned bands,
+                                       bool prime) __arm_streaming __arm_inout("za")
+{
+    const svbool_t all = svptrue_b32();
+    if (bands == 1) {
+        svmopa_za32_f32_m(0, all, all, av, svld1_f32(svwhilelt_b32_s32(0, width), row));
+    } else if (bands == 2) {
+        const svfloat32x2_t bv = svld1_f32_x2(svwhilelt_c32_u64(0, width, 2), row);
+        svmopa_za32_f32_m(0, all, all, av, svget2_f32(bv, 0));
+        svmopa_za32_f32_m(1, all, all, av, svget2_f32(bv, 1));
+    } else {
+        const svfloat32x4_t bv = prime ? svldnt1_f32_x4(columns, row) : svld1_f32_x4(columns, row);
+        svmopa_za32_f32_m(0, all, all, av, svget4_f32(bv, 0));
+        svmopa_za32_f32_m(1, all, all, av, svget4_f32(bv, 1));
+        svmopa_za32_f32_m(2, all, all, av, svget4_f32(bv, 2));
+        if (bands == 4) svmopa_za32_f32_m(3, all, all, av, svget4_f32(bv, 3));
+    }
+}
+
 COB_SME_INLINE void cob_sme_short_k_core(int count, const float *packed, const float *b, int stride,
-                                         svcount_t columns,
+                                         svcount_t columns, int width, unsigned bands,
                                          const float *next) __arm_streaming __arm_inout("za")
 {
     const svbool_t all = svptrue_b32();
@@ -913,12 +936,7 @@ COB_SME_INLINE void cob_sme_short_k_core(int count, const float *packed, const f
 #define COB_SME_SHORT_K_STEP(kk)                                                                   \
     do {                                                                                           \
         const float *addr = b + (size_t)(p + kk) * stride;                                         \
-        svfloat32x4_t bv = next ? svldnt1_f32_x4(columns, addr) : svld1_f32_x4(columns, addr);     \
-        svfloat32_t av = svget4_f32(a4, kk);                                                       \
-        svmopa_za32_f32_m(0, all, all, av, svget4_f32(bv, 0));                                     \
-        svmopa_za32_f32_m(1, all, all, av, svget4_f32(bv, 1));                                     \
-        svmopa_za32_f32_m(2, all, all, av, svget4_f32(bv, 2));                                     \
-        svmopa_za32_f32_m(3, all, all, av, svget4_f32(bv, 3));                                     \
+        cob_sme_short_step(svget4_f32(a4, kk), addr, columns, width, bands, next != NULL);          \
     } while (0)
         COB_SME_SHORT_K_STEP(0);
         COB_SME_SHORT_K_STEP(1);
@@ -928,18 +946,14 @@ COB_SME_INLINE void cob_sme_short_k_core(int count, const float *packed, const f
     }
     for (; p < count; ++p) {
         svfloat32_t av = svld1_f32(all, packed + (size_t)p * 16);
-        svfloat32x4_t bv = svld1_f32_x4(columns, b + (size_t)p * stride);
-        svmopa_za32_f32_m(0, all, all, av, svget4_f32(bv, 0));
-        svmopa_za32_f32_m(1, all, all, av, svget4_f32(bv, 1));
-        svmopa_za32_f32_m(2, all, all, av, svget4_f32(bv, 2));
-        svmopa_za32_f32_m(3, all, all, av, svget4_f32(bv, 3));
+        cob_sme_short_step(av, b + (size_t)p * stride, columns, width, bands, false);
     }
 }
 
 COB_SME_INLINE void cob_sme_short_k_tile(int count, const float *packed, const float *b, int stride,
                                          svcount_t columns) __arm_streaming __arm_inout("za")
 {
-    cob_sme_short_k_core(count, packed, b, stride, columns, NULL);
+    cob_sme_short_k_core(count, packed, b, stride, columns, 64, 4, NULL);
 }
 
 COB_SME_INLINE void cob_sme_write_short_c(int m, int n, float *c, int ldc,
@@ -1035,7 +1049,15 @@ COB_SME_INLINE void cob_sme_transposed_short_rows(int m, int n, int k, const flo
             const svcount_t mask = svwhilelt_c32_u64(0, width, 4);
             svzero_za();
             const float *here = b + p * ldb + j;
-            if (prime) {
+            if (width <= 48) {
+                if (width <= 16)
+                    cob_sme_short_k_core(depth, packed_a, here, ldb, mask, width, 1, NULL);
+                else if (width <= 32)
+                    cob_sme_short_k_core(depth, packed_a, here, ldb, mask, width, 2, NULL);
+                else
+                    cob_sme_short_k_core(depth, packed_a, here, ldb, mask, width, 3, NULL);
+                cob_sme_write_short_c(m, width, c + j, ldc, p == 0);
+            } else if (prime) {
                 /* Bring a later complete B tile into L2. Near the end
                    advance into the next panel only if all rows exist. */
                 const float *next = b + p * ldb;
@@ -1044,7 +1066,7 @@ COB_SME_INLINE void cob_sme_transposed_short_rows(int m, int n, int k, const flo
                 else if (p + panel_depth + depth <= (size_t)k)
                     next += (size_t)panel_depth * ldb +
                             (n < 128 ? 0 : j + gap - ((size_t)n / 64) * 64);
-                cob_sme_short_k_core(depth, packed_a, here, ldb, mask, next);
+                cob_sme_short_k_core(depth, packed_a, here, ldb, mask, width, 4, next);
                 cob_sme_add_short_c(m, width, c + j, ldc, p == 0);
             } else {
                 cob_sme_short_k_tile(depth, packed_a, here, ldb, mask);

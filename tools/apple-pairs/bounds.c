@@ -354,6 +354,10 @@ static void *boundaries(void *unused)
         check(8 + i % 9, 65 + i, 497 + i);
         check(16 - i % 9, 512 - i, 1024 + i);
     }
+    for (int i = 0; i <= 48; ++i) {
+        check(5 + i % 12, 65 + i, 193 + i);
+        check(16 - i % 10, 129 + i, 768 + i);
+    }
     check(17, 512, 193);
     check(129, 1024, 768);
     check(64, 2048, 768);
