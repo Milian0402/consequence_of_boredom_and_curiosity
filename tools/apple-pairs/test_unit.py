@@ -21,7 +21,7 @@ class UnitTest(unittest.TestCase):
         pin = {"sources": {p.name: unit.digest(p) for p in unit.SOURCES}}
         (folder / "unit.json").write_text(json.dumps(pin))
 
-    def measure(self, errors):
+    def measure(self, errors, specialized=()):
         score = self.score
         batch, copies = score.schedule("unit", 256, 256, 256)
         for seed in score.SEEDS:
@@ -39,7 +39,10 @@ class UnitTest(unittest.TestCase):
                         writer.writerow(["square", 256, 256, 256, seed, r, position, method,
                                          batch, time, error, time, time, copies, .0001, code])
         with patch("builtins.print"):
-            row, = unit.report(self.folder, score, table=True)
+            if specialized:
+                row, = unit.summarize("unit", self.folder, score, True, specialized)
+            else:
+                row, = unit.report(self.folder, score, table=True)
         return row
 
     def test_strict_cutoff(self):
@@ -57,6 +60,23 @@ class UnitTest(unittest.TestCase):
         row = self.measure({"cob": .008})
         self.assertFalse(row["cob_pass"])
         self.assertEqual(row["eligible_speed"], "")
+
+    def test_no_passing_competitor(self):
+        row = self.measure(dict.fromkeys(self.score.PEERS, .005))
+        self.assertTrue(row["cob_pass"])
+        self.assertEqual(row["best_eligible"], "")
+        self.assertEqual(row["eligible_speed"], "")
+
+    def test_specialists_rank_separately(self):
+        controls = ("apple", "mp")
+        with self.assertRaisesRegex(ValueError, "specialized control"):
+            self.measure({}, controls)
+        self.score.PEERS = tuple(q for q in self.score.PEERS if q not in controls)
+        row = self.measure({"apple": .003}, controls)
+        self.assertEqual(row["speed"], 2)
+        self.assertEqual(row["eligible_speed"], 2)
+        self.assertEqual(row["specialized_speed"], .5)
+        self.assertEqual(row["specialized_eligible"], 1.5)
 
     def test_collection_limit(self):
         for error in (.008001, -1, float("nan")):

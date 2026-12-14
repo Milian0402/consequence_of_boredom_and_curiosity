@@ -38,12 +38,39 @@ python3 tools/apple-pairs/first.py score build/first-results
 
 [The unit-range comparison](unit.py) uses the same 35 shapes, four seeds, 16 entries, call order and batch counts as the main ranking. It doubles both input arrays to span [−1, 1), close to the [upstream distribution](https://github.com/UlasSertan/MaxMulSK/blob/7473af234eeaa79061bcc693acca77ad8a4e9c75/common/utils.hpp#L13-L20). This quadruples the exact answer. Branches triggered by input values may change.
 
-For this comparison only, collect timings up to a maximum absolute error of 0.008 so that the time for the very same failing call is visible. Apply the original **0.002** limit to every method, including COB, across all seeds of each shape for the eligible comparison. `speed` counts every measured competitor, including any that missed the limit. `eligible_speed` only counts opponents that passed and is empty on any shape where COB failed. `errors.csv` lists the largest absolute errors before applying either cutoff. A private copy of the runner and scorer performs collection. The primary ranking and its 0.002 cutoff are unchanged.
+For this comparison only, collect timings up to a maximum absolute error of 0.008 so that the time for the very same failing call is visible. Apply the original **0.002** limit to every method, including COB, across all seeds of each shape for the eligible comparison. `speed` counts every measured competitor, including any that missed the limit. `eligible_speed` only counts opponents that passed and is empty when COB failed or all external rivals failed. `errors.csv` lists the largest absolute errors before applying either cutoff. A private copy of the runner and scorer performs collection. The primary ranking and its 0.002 cutoff are unchanged.
 
 ```sh
 python3 tools/apple-pairs/test_unit.py
 python3 tools/apple-pairs/unit.py build/unit --build build/field --table
 python3 tools/apple-pairs/unit.py build/unit
+```
+
+## Other input values and row strides
+
+The [input comparison](structured.py) asks how much the result changes when identical dimensions have different data. It also checks separately padded row strides. The [per-shape driver](structured.inc) uses the library loader, guards, clock types, thread policy and CSV header from the original warm benchmark. It checks every output against FP64, all padding and both inputs before timing. Each panel uses a complete balanced order for each of four new seeds, with a target of two billion multiply-adds per batch and at least one product. Values always enter and leave through FP32 buffers.
+
+| Panel | Generation from independent draws in [−1, 1) |
+|---|---|
+| `signed` | Unchanged |
+| `strided` | Same values with 7, 17 and 11 extra floats per row of A, B and C |
+| `half` | Round to binary16 then store as FP32 |
+| `padded` | Set the last ⌊K/8⌋ entries of each dot to zero in both inputs |
+| `positive` | Uniform [0, 1) |
+| `relu` | Replace negative values with zero |
+| `binary` | Use only the signs, −1 and +1 |
+| `q6`, `q7` | Integer multiples of 1/64 or 1/128 in [−1, 1) |
+| `offgrid` | As for `q7`, then add 1/256 to the last element of B. The last column of A must include a magnitude of at least 3/4 |
+| `gram`, `positivegram` | Set B equal to Aᵀ for signed or positive inputs |
+| `almost` | As for `gram`, then change the penultimate element of B by 1/4 toward zero |
+
+Use `--earlier` for the first measured build (`8dd7d09`). `base` still means `a13b6bb` and `initial` means `8dd7d09`. Neither is an external rival. For exact Gram products, [two extra Accelerate controls](syrk.c) know in advance that the matrix is symmetric. These appear separately under `specialized_speed` and `specialized_eligible`. Both pay for copying the lower triangle to the upper one. The double-precision control also pays for allocation and conversion both ways. The strided panel uses only libraries with support for independent row strides in these adapters.
+
+Collect times even for finite outputs that miss the accuracy cutoff, then apply the same 0.002 limit to every method over all four seeds. The table keeps all times and per-method errors. An empty `eligible_speed` means COB failed or no external rival passed. The unfiltered `speed` compares time alone.
+
+```sh
+python3 tools/apple-pairs/structured.py build/structured --build build/field --earlier build/initial --table
+python3 tools/apple-pairs/structured.py build/structured
 ```
 
 ## Rounding and allocation failures

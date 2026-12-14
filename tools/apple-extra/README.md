@@ -66,3 +66,16 @@ python3 tools/apple-extra/extra.py build/older-field --panel legacy
 ```
 
 [The Rust adapters](legacy/lib.rs) call `matrixmultiply` (`mm`), `coral-aarch64` (`coral`), `gemm` with its Apple AMX option (`rustgemm`) and `tract-linalg` (`tract`). Rayon, threaded GEMM and external BLAS backends are disabled. The tract call uses views of the original matrices, chooses its native FP32 kernel, packs both operands and stores into the supplied output in the measured call. Coral and BLASFEO use the column-major identity Cᵀ = BᵀAᵀ. The raw files use the `public` prefix because they reuse that panel's exact dimensions and order.
+
+## Three more SME configurations
+
+A separate run covers all 90 ranking shapes against the two kernels below, plus MaxMulSK, OpenBLAS and Accelerate. Use `--variants` both for measurement and replay. The seeds and the target batch work match the other public, unseen and uneven comparisons here.
+
+```sh
+bash tools/apple-extra/variants.sh build/extra-variants
+python3 tools/apple-extra/extra.py build/variants --variants --primary build/field --extra build/extra-variants --table
+python3 tools/apple-extra/extra.py build/variants --variants
+```
+
+- `v92` uses [ARMv9.2-gemm](https://github.com/vlovero/ARMv9.2-gemm/tree/def9a17f5527366c37a0ad378ec06de6adfbcb93) with OpenMP disabled. It calls the Fortran entry point to compute Cᵀ = Bᵀ Aᵀ in the original buffers. The kernel reuses per-thread workspace and packs the inputs within each call.
+- `hpc` and `hdirect` run the one-thread packed and direct-B [hpc-math-core kernels](https://github.com/vdeviatkov/hpc-math-core/blob/c297b0bfa8f05a85d6e0e23ac6fca20b94621985/benchmarks/sme_params.hpp) with the project's measured tile and block sizes. The [build script](variants.sh) adds a non-owning matrix constructor to an extracted copy of the header so the kernel can operate on caller buffers. It preserves all internal pack allocations and the original computational source.

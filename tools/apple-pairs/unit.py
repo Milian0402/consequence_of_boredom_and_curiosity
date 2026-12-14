@@ -71,10 +71,10 @@ def run(folder, build, tmp, score):
     verify(build)
 
 
-def eligibility(folder, seeds):
+def eligibility(folder, seeds, panel):
     maxima = {}
     for seed in seeds:
-        with gzip.open(folder / f"unit-{seed}.csv.gz", "rt") as source:
+        with gzip.open(folder / f"{panel}-{seed}.csv.gz", "rt") as source:
             for row in csv.DictReader(source):
                 case = tuple(row[x] for x in ("family", "m", "n", "k"))
                 group = maxima.setdefault(case, {})
@@ -83,48 +83,65 @@ def eligibility(folder, seeds):
     return maxima
 
 
-def write_csv(path, rows):
+def write_csv(path, rows, precision=9):
     with path.open("w", newline="") as out:
         writer = csv.DictWriter(out, list(rows[0]), lineterminator="\n")
         writer.writeheader()
         for row in rows:
-            writer.writerow({k: f"{v:.9g}" if isinstance(v, float) else v for k, v in row.items()})
+            writer.writerow({k: f"{v:.{precision}g}" if isinstance(v, float) else v for k, v in row.items()})
 
 
 def report(folder, score, table=False):
     pin = json.loads((folder / "unit.json").read_text())
     require(pin["sources"] == {p.name: digest(p) for p in SOURCES}, "different sources")
+    return summarize("unit", folder, score, table)
+
+
+def summarize(panel, folder, score, table, specialized=()):
     require(not (folder / "protocol").exists(), "unexpected shape override")
-    data, errors, cpu, rms = score.load("unit", folder)
-    maxima = eligibility(folder, score.SEEDS)
+    require(not set(specialized).intersection(score.PEERS), "specialized control in ranking")
+    data, errors, cpu, rms = score.load(panel, folder)
+    maxima = eligibility(folder, score.SEEDS, panel)
     rows, checks = [], []
     for case, values in data.items():
         fields = dict(zip(("family", "m", "n", "k"), case))
         row = dict(fields, **score.metrics(values))
         eligible = {key for key, peak in maxima[case].items() if peak <= CUTOFF}
         admitted = [key for key in score.PEERS if key in eligible]
-        require(admitted, f"no eligible rival for {case}")
-        best = min(admitted, key=row.get)
+        best = min(admitted, key=row.get) if admitted else ""
         row.update(cob_pass=int("cob" in eligible), best_eligible=best,
-                   eligible_speed=row[best] if "cob" in eligible else "",
+                   eligible_speed=row[best] if best and "cob" in eligible else "",
                    failed=" ".join(key for key in score.METHODS if key not in eligible))
+        if specialized:
+            passing = [q for q in specialized if q in eligible]
+            row["specialized_speed"] = min(row[q] for q in specialized)
+            row["specialized_eligible"] = (min(row[q] for q in passing)
+                                           if passing and "cob" in eligible else "")
         row.update({f"speed_{s}": score.metrics(values, s)["speed"] for s in score.SEEDS})
         rows.append(row)
         checks.append(dict(fields, **maxima[case]))
     print("All measured times, even for methods over the absolute cutoff")
     print("       panel    N   speed  win  >5%  <-5%  worst   total    old   won")
-    score.summary("unit", rows)
-    valid = [row["eligible_speed"] for row in rows if row["cob_pass"]]
+    score.summary(panel, rows)
+    valid = [r["eligible_speed"] for r in rows if r["eligible_speed"] != ""]
+    print(f"At {CUTOFF} absolute error, {sum(r['cob_pass'] for r in rows)}/{len(rows)} COB passes")
     if valid:
-        print(f"At {CUTOFF} absolute error, {len(valid)}/{len(rows)} COB passes, "
-              f"{sum(x>1 for x in valid)} leads, {geometric_mean(valid):.5f} on passing cases")
+        print(f"{sum(x > 1 for x in valid)}/{len(valid)} leads with a passing rival, "
+              f"{geometric_mean(valid):.5f} on that subset")
+    if specialized:
+        for key in ("specialized_speed", "specialized_eligible"):
+            ratios = [r[key] for r in rows if r[key] != ""]
+            if ratios:
+                print(f"{key} {sum(v > 1 for v in ratios)}/{len(ratios)} leads, "
+                      f"{geometric_mean(ratios):.5f}")
     for name in score.METHODS:
         count = sum(x[name] <= CUTOFF for x in checks)
         print(f"{name:>12} {count}/{len(rows)} pass, max {errors[name]:.9g}  "
               f"RMS {rms[name]:.9g}  CPU/caller {cpu[name]:.6f}")
     if table:
-        write_csv(folder / "unit.csv", rows)
-        write_csv(folder / "errors.csv", checks)
+        write_csv(folder / f"{panel}.csv", rows)
+        name = "errors.csv" if panel == "unit" else f"{panel}-errors.csv"
+        write_csv(folder / name, checks, precision=17)
     return rows
 
 
