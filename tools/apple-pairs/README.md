@@ -124,13 +124,15 @@ python3 tools/apple-pairs/chains.py
 
 - `tails` checks all outputs of 26,624 products. The inserted vectors include runs, gradual drift and cancellation.
 - `linked` checks all outputs of 35,280 products. Each input can have substantial variation even as the magnitude of the product stays almost constant.
+- `ties` checks all outputs of 10,800 products with 302 to 768 terms. The additions in an interrupted run can land halfway between consecutive FP32 results. The cases include a single hidden row or column and three different starting points for the ties.
+- `staggered` checks all outputs of 30,500 products. One group varies both factors while keeping the products nearly constant except for three interruptions. The other two groups hold one magnitude fixed and vary the other in steps of a power of two. Both constructions vary the rounding offset with the growing sum.
 - `scaled` checks all outputs of 8,192 products. The background scale varies independently of the planted signal. Random and periodic interruptions can hide an otherwise strong pair.
 - `independent` generates 4,608 products with a separate random background at each entry. It checks the planted dot for accuracy and the entire output for finiteness. Use `--seed` and `--count` with `independent` or `scaled` to draw another set.
 
-Each reference dot uses binary64 products and `math.fsum`. The three exhaustive checks repeat background rows and columns, so four reference dots cover every entry. The optional `--before` argument adds a comparison on the same buffers. Only errors in the new build affect the exit status.
+Each reference dot uses binary64 products and `math.fsum`. The five exhaustive checks repeat background rows and columns, so four reference dots cover every entry. The optional `--before` argument adds a comparison on the same buffers. Only errors in the new build affect the exit status.
 
 ```sh
-for suite in tails linked scaled independent
+for suite in tails linked ties staggered scaled independent
 do
     python3 tools/apple-pairs/transitions.py build/followup --suite "$suite" \
         --before build/before.dylib > "build/$suite.csv" || exit 1

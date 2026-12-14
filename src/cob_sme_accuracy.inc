@@ -550,6 +550,58 @@ static int cob_sme_column_group(int n, int k, const float *b, int ldb, int ldc)
 #include "cob_sme_signs.inc"
 #include "cob_sme_ratios.inc"
 
+static int cob_sme_flat_rows(size_t m, const float *a, size_t lda)
+{
+    for (size_t i = 0; i < m; ++i) {
+        const float32x4_t v = vabsq_f32(vld1q_f32(a + i * lda));
+        const float lo = vminvq_f32(v);
+        if (lo > 0.f && lo >= .999f * vmaxvq_f32(v)) return 1;
+    }
+    return 0;
+}
+
+/* A flat factor can make products with quite different magnitudes
+   round the same way. Check both orientations, including the side
+   skipped by the run probes. Ignore zero padding. */
+static int cob_sme_flat_factor(size_t m, size_t n, size_t k, const float *a, size_t lda,
+                               const float *b, size_t ldb)
+{
+    const size_t p = k / 2;
+    const size_t step = n < 4 ? 1 : 4;
+    uint32x4_t hit = vdupq_n_u32(0);
+    for (size_t j = 0; j < n; j += step) {
+        const float *col = b + p * ldb + (j + step <= n ? j : n - step);
+        const float32x4_t x = vabsq_f32(cob_sme_peek(col, step == 1));
+        const float32x4_t y = vabsq_f32(cob_sme_peek(col + ldb, step == 1));
+        const float32x4_t z = vabsq_f32(cob_sme_peek(col + 2 * ldb, step == 1));
+        const float32x4_t w = vabsq_f32(cob_sme_peek(col + 3 * ldb, step == 1));
+        const float32x4_t lo = vminq_f32(vminq_f32(x, y), vminq_f32(z, w));
+        const float32x4_t hi = vmaxq_f32(vmaxq_f32(x, y), vmaxq_f32(z, w));
+        hit = vorrq_u32(hit, vandq_u32(vcgtzq_f32(lo), vcgeq_f32(lo, vmulq_n_f32(hi, .999f))));
+    }
+    return vmaxvq_u32(hit) || cob_sme_flat_rows(m, a + p, lda);
+}
+
+/* A gap can also hide every sample in the second half of a dot.
+   Check the first quarter independently of those samples on short
+   reductions. On ordinary inputs a small term in each line usually
+   rules out a sustained run at this scale. */
+static inline int cob_sme_quarter_candidate(size_t m, size_t n, size_t k, const float *a,
+                                            size_t lda, const float *b, size_t ldb)
+{
+    const size_t p = k / 4;
+    const float cutoff = k <= 512 ? .25f : .15625f;
+    if (m <= 4 || n > 2 * m) return cob_sme_row_mass(a + p, lda, m, 32, cutoff, 32);
+    return cob_sme_column_mass(b + p * ldb, ldb, n, 32, cutoff, 32);
+}
+
+static inline int cob_sme_quarter_pair(size_t m, size_t n, size_t k, const float *a, size_t lda,
+                                       const float *b, size_t ldb)
+{
+    const size_t p = k / 4;
+    return cob_ratio_probe(m, n, a + p, lda, b + p * ldb, ldb);
+}
+
 static int cob_sme_risky_pairs(int m, int n, int k, const float *a, int lda, const float *b,
                                int ldb, enum cob_dot_pattern result)
 {
@@ -558,10 +610,15 @@ static int cob_sme_risky_pairs(int m, int n, int k, const float *a, int lda, con
     if ((k >= COB_WINDOW_MIN || (k >= 512 && m >= 5 && n >= 16 && result == COB_DOTS_MIXED)) &&
         cob_sign_pairs(m, n, k, a, lda, b, ldb))
         return 1;
-    if (k >= 512 && n > 1 && cob_sme_pair_candidate(m, n, k, a, lda, b, ldb) &&
-        cob_ratio_pairs(m, n, k, a, lda, b, ldb))
-        return 1;
-    return 0;
+    if (k < COB_SME_DOT_SCAN) return 0;
+    if (k < COB_SIGN_DEPTH && cob_sme_flat_factor(m, n, k, a, lda, b, ldb)) return 1;
+    if (n <= 1) return 0;
+    const int candidate = k >= 512 && cob_sme_pair_candidate(m, n, k, a, lda, b, ldb);
+    if (candidate && cob_ratio_pairs(m, n, k, a, lda, b, ldb)) return 1;
+    if (k > 1536) return 0;
+    if (!candidate && (k > COB_SIGN_MIN || !cob_sme_quarter_candidate(m, n, k, a, lda, b, ldb)))
+        return 0;
+    return cob_sme_quarter_pair(m, n, k, a, lda, b, ldb);
 }
 
 /* Check the cheaper side first. A sign run by itself only needs shorter
@@ -613,6 +670,10 @@ static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const flo
             return COB_DOTS_LINES;
         return COB_DOTS_PARALLEL;
     }
+    /* A sign run or a correlated sample can survive both the scale
+       filter and the probes in the second half. A 512-term slab may
+       still round repeatedly in the same direction. */
+    if (k > COB_SIGN_MIN && cob_sme_quarter_pair(m, n, k, a, lda, b, ldb)) return COB_DOTS_PARALLEL;
     if (k >= COB_SIGN_DEPTH && cob_sme_cycle(m, n, a, lda, b, ldb)) return COB_DOTS_PARALLEL;
     return COB_DOTS_COHERENT;
 }
@@ -852,7 +913,12 @@ static int cob_sme_gram_product(int rows, int k, const float *a, int lda, const 
 {
     const size_t count = rows;
     const int half = rows / 2;
+    /* The symmetry shortcut must not undo the decision to widen
+       a flat or reciprocal pair. Once B is verified as the transpose
+       of A, every flat column is already covered by the row check. */
     if (cob_sme_row_run(a, lda, count, k) != COB_RUN_NONE ||
+        (k < COB_SIGN_DEPTH && cob_sme_flat_rows(count, a + k / 2, lda)) ||
+        cob_sme_quarter_pair(count, count, k, a, lda, b, ldb) ||
         (k >= 1024 && cob_sme_cycle(count, 0, a, lda, b, ldb)) ||
         (k >= COB_WINDOW_MIN && cob_sign_gram(count, k, a, lda)) ||
         cob_sme_sample_pattern(half, half, k, a, lda, b + (rows - half), ldb) != COB_DOTS_MIXED) {

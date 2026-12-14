@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from transitions import check_target, evaluate, independent, linked, scaled, tails
+from transitions import check_target, evaluate, independent, linked, scaled, staggered, tails, ties
 
 
 def multiply(m, n, k, a, lda, b, ldb, c, ldc):
@@ -23,16 +23,39 @@ class TransitionTest(unittest.TestCase):
     def test_repeated_background(self):
         def perturb(*args):
             multiply(*args)
-            # Entry (0, 1) is outside the planted dot in all three examples.
+            # Entry (0, 1) is outside the planted dot in each example.
             ctypes.c_float.from_address(args[-2] + ctypes.sizeof(ctypes.c_float)).value += .25
 
-        for case in (next(tails()), next(linked()), next(scaled())):
+        for case in (next(tails()), next(linked()), next(ties()), next(staggered()), next(scaled())):
             self.assertNotEqual(case[5:7], (0, 1))
             correct, wrong = evaluate({"reference": multiply, "off": perturb}, *case)
             self.assertEqual(correct[-1], 1)
             self.assertEqual(correct[8], wrong[8])
             self.assertGreater(wrong[-2], .24)
             self.assertEqual(wrong[-1], 0)
+
+    def test_rounding_ties(self):
+        # The same repeated half-spacing can round up at every step
+        # of a single chain. Summing in double precision avoids the drift.
+        case = next(c for c in ties() if c[0] == "ties_0_0_column" and len(c[3]) == 511)
+        self.assertEqual(case[5:7], (16, 64))
+        _, _, _, _, _, _, _, a, b = case
+        exact = math.fsum(a.astype(np.float64) * b)
+        self.assertEqual(exact, 495.25 - 195 * 2.**-16)
+        self.assertGreater(abs(float(np.cumsum(a * b)[-1]) - exact), .002)
+        ref, = evaluate({"reference": multiply}, *case)
+        self.assertEqual(ref[-1], 1)
+
+    def test_staggered_background(self):
+        case = next(staggered())
+        self.assertEqual(case[:3], ("reciprocal_0_0.75", 17, 65))
+        for vector in case[3:5] + case[7:]:
+            self.assertEqual(vector.shape, (2162,))
+            self.assertEqual(vector.dtype, np.float32)
+            self.assertLessEqual(np.max(np.abs(vector)), 1.)
+        ref, = evaluate({"reference": multiply}, *case)
+        self.assertAlmostEqual(ref[7], 4.000321995306287)
+        self.assertEqual(ref[-1], 1)
 
     def test_scaled_background(self):
         case = next(scaled(count=1))

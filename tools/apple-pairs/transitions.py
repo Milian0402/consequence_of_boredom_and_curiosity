@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Check a hidden dot that changes character after an ordinary prefix.
 
-The tails, linked and scaled suites repeat background vectors. Four reference
-dots cover every entry. The independent suite uses distinct background
+The tails, linked, ties, staggered and scaled suites use repeated backgrounds.
+Four reference dots cover every entry. The independent suite uses distinct background
 entries. Check the planted dot for accuracy and every output for finiteness.
 In each case the reference uses exact binary64 products and math.fsum.
 """
@@ -60,6 +60,104 @@ def tails():
                 for m, n in shapes:
                     row, col = (m - 1, 0) if tag == "gate" else (m // 3, n // 3)
                     yield f"{tag}_{start}", m, n, u, v, row, col, left, right
+
+
+def ties():
+    """Successive terms at half a unit in the last place of a growing sum."""
+    rng = np.random.Generator(np.random.PCG64(13370533))
+    shapes = ((17, 65), (35, 183), (65, 36), (117, 129), (131, 257), (384, 511),
+              (385, 513), (194, 510), (387, 514), (173, 44), (449, 67), (92, 509))
+    for k in (302, 328, 351, 367, 373, 392, 408, 409, 425, 446, 460, 478, 492, 510,
+              511, 512, 513, 543, 576, 603, 640, 704, 752, 767, 768):
+        t = np.arange(k)
+        low = (.5 + (t % 8) * .0625).astype(np.float32)
+        band = np.where(((t + 1) // 32) % 2, -low, low)
+        one = np.ones(k, dtype=np.float32)
+        for m, n in shapes:
+            x, y = rng.random((2, k), dtype=np.float32) - .5
+            # Interrupt a long run around the ends and the magnitude probes.
+            # Some dots also break at one or more of the three ratio probes.
+            for interruption in range(4):
+                gap = (t < 32) | (t >= k - 8)
+                for start in range(113, k - 7, 241):
+                    gap |= (t >= start) & (t < start + 8)
+                for start in (k // 2, 3 * k // 4, 3 * k // 8)[:interruption]:
+                    gap |= (t >= start - 5) & (t < start + 9)
+                # Change the rounding increments as the partial sum crosses
+                # successive powers of two. FP32 spacing doubles each time.
+                for pattern in range(3):
+                    if pattern == 0:
+                        step = (t >= 300) * 2.**-16
+                    elif pattern == 1:
+                        step = np.select((t < 155, t < 290, t < 545), (0., 2.**-17, 2.**-16),
+                                         2.**-15)
+                    else:
+                        step = np.select((t < 111, t < 154, t < 285, t < 545),
+                                         (0., 2.**-18, 2.**-17, 2.**-16), 2.**-15)
+                    tied = np.where(gap, low, 1. - step).astype(np.float32)
+                    key = f"ties_{interruption}_{pattern}"
+                    yield key + "_column", m, n, one, band, m - 1, n - 1, one, tied
+                    yield key + "_hidden", m, n, x, y, 0, 0, one, tied
+                    yield key + "_row", m, n, x, y, m - 1, 0, -tied, one
+
+
+def staggered():
+    """Track rounding near powers of two as the exact sum grows."""
+    shapes = ((17, 65), (32, 64), (35, 257), (80, 192), (63, 100), (96, 36),
+              (130, 107), (129, 260), (65, 134), (92, 44))
+    rng = np.random.default_rng(40011)
+    for index in range(6500):
+        m, n = shapes[index % len(shapes)]
+        k = int(rng.integers(302, 2208))
+        t = np.arange(k)
+        x, y = rng.random((2, k), dtype=np.float32) - .5
+        level = float(rng.choice((.25, .375, .5, .625, .6875, .75, .8125)))
+        a = level + (1 - level) * rng.random(k, dtype=np.float32)
+        # Each product falls just above or below the halfway point.
+        half = 2.**(np.floor(np.log2(np.maximum(1., t * level))) - 24)
+        b = ((level - half * float(rng.choice((.9, 1., 1.1)))) / a).astype(np.float32)
+        for p in (k // 2, 3 * k // 4, 3 * k // 8):
+            b[p-4:p+9] = rng.random(13, dtype=np.float32)
+        if index % 3 == 0:
+            sign = np.sign(rng.random(k, dtype=np.float32) - .5)
+            a *= sign
+            b *= sign
+        if index % 4 == 0:
+            b[k//2:] *= -1
+        if (index // len(shapes)) % 2:
+            a, b = b, a
+        yield f"reciprocal_{index}_{level}", m, n, x, y, 0, 0, a, b
+
+    # A different way to sustain the bias is to keep one factor flat.
+    # Vary the other on a dyadic grid, then subtract half a spacing.
+    for seed, start, stop, amplitudes in (
+        (301899, 302, 1025, (.5, .75, .875, 1., 1., 1., 1., 1.)),
+        (357117, 768, 3073, (.125, .25, .375, .5, .75, .875, 1., 1.)),
+    ):
+        rng = np.random.default_rng(seed)
+        for index in range(12000):
+            m, n = shapes[index % len(shapes)]
+            k = int(rng.integers(start, stop))
+            low = float(rng.choice((.125, .25, .375, .5, .5, .5625, .625, .6875, .75, .8125)))
+            amp = float(rng.choice(amplitudes))
+            x, y = rng.random((2, k), dtype=np.float32) - .5
+            scale = 2**int(rng.integers(4, 11))
+            terms = rng.integers(int(low * scale) + 1, scale + 1, size=k) / scale
+            half = 2.**(np.floor(np.log2(np.cumsum(terms) * amp)) - 24)
+            if index % 3 == 0:
+                t = np.arange(k)
+                half = np.select((t < 118, t < 162, t < 290), (0., 2.**-18, 2.**-17), 2.**-16)
+            a = np.full(k, amp, dtype=np.float32)
+            b = (terms - half / amp).astype(np.float32)
+            if index % 3 == 1:
+                sign = np.sign(rng.random(k, dtype=np.float32) - .5)
+                a *= sign
+                b *= sign
+            if index % 5 == 1:
+                b *= -1
+            if (index // len(shapes)) % 2:
+                a, b = b, a
+            yield f"grid_{seed}_{index}_{low}_{amp}_{scale}", m, n, x, y, 0, 0, a, b
 
 
 def linked():
@@ -256,7 +354,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("--before", type=Path, help="another shared library for comparison")
-    parser.add_argument("--suite", choices=("tails", "linked", "independent", "scaled"), required=True)
+    fixed = {"tails": tails, "linked": linked, "ties": ties, "staggered": staggered}
+    parser.add_argument("--suite", choices=(*fixed, "independent", "scaled"), required=True)
     parser.add_argument("--seed", type=int, help="override the independent or scaled suite seed")
     parser.add_argument("--count", type=int, help="override the independent or scaled suite size")
     args = parser.parse_args()
@@ -271,7 +370,8 @@ def main():
     else:
         if optional:
             parser.error("--seed and --count only apply to independent and scaled")
-        cases, check = (tails() if args.suite == "tails" else linked()), evaluate
+        cases = fixed[args.suite]()
+        check = evaluate
     methods = {}
     if args.before:
         methods["before"] = library(args.before)

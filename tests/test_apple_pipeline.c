@@ -361,7 +361,9 @@ static int check_periodic_column(int kind)
 /* Once a sum reaches 256, adding 1 - 2^-16 to an integer ties
    upward. A single chain misses this case by 195 / 65536. Test the
    actual packed kernel even if the public input check widens the dot. */
-static int check_edge_ties(int m, int n, int bottom)
+enum tie_case { STRIP_TIE, BOTTOM_TIE, INTERIOR_TIE };
+
+static int check_edge_ties(int m, int n, enum tie_case kind)
 {
     ++cases_run;
     enum { k = 511 };
@@ -370,7 +372,7 @@ static int check_edge_ties(int m, int n, int bottom)
     float *c = matrix((size_t)m * n);
     double sums[2] = {0};
     for (int i = 0; i < m; ++i) {
-        const float x = bottom && i < m - m % 16 ? .125f : 1.f;
+        const float x = kind == BOTTOM_TIE && i < m - m % 16 ? .125f : 1.f;
         for (int p = 0; p < k; ++p) a[(size_t)i * k + p] = x;
     }
     for (int p = 0; p < k; ++p) {
@@ -382,8 +384,10 @@ static int check_edge_ties(int m, int n, int bottom)
         sums[1] += edge;
         for (int j = 0; j < n; ++j) b[(size_t)p * n + j] = j == n - 1 ? edge : plain;
     }
-    int ok = cob_sgemm_sme_classical(m, n, k, a, k, b, n, c, n, 2048);
-    for (int pass = 0; pass < 2 && ok; ++pass) {
+    /* Full tiles need the public input check to select the wider sum. */
+    const int first = kind == INTERIOR_TIE;
+    int ok = first || cob_sgemm_sme_classical(m, n, k, a, k, b, n, c, n, 2048);
+    for (int pass = first; pass < 2 && ok; ++pass) {
         if (pass) {
             for (size_t t = 0; t < (size_t)m * n; ++t) c[t] = NAN;
             cob_sgemm_rowmajor(m, n, k, a, k, b, n, c, n);
@@ -470,7 +474,7 @@ static int check_signs(size_t n)
     return ok;
 }
 
-enum gram_case { GRAM_MIXED, GRAM_BIASED, GRAM_NEAR, GRAM_LATE, GRAM_WITHIN };
+enum gram_case { GRAM_MIXED, GRAM_BIASED, GRAM_NEAR, GRAM_LATE, GRAM_WITHIN, GRAM_TIES };
 
 /* After a zero prefix, the dot of rows 0 and 1 adds 988 terms just
    below one, then subtracts 988. A long FP32 sum can lose most of
@@ -498,10 +502,30 @@ static float gram_within_value(int i, int p)
     return p & 256 ? -1.f + (3 - d) * 0x1p-24f : 1.f - (64 - d) * 0x1p-24f;
 }
 
+/* Interrupt both lines at the run samples. The last two rows
+   cancel to 62 + 3/1024, but a single FP32 chain gives 62 + 6/1024.
+   Checking only the size of the completed dot misses this error. */
+static float gram_tie_value(int i, int m, int p)
+{
+    if (p < 8 || (p >= 113 && p < 121) || (p >= 354 && p < 362) || p >= 506) return 0.f;
+    if (i < m - 2) return i >= m / 2 && ((p + 1) / 32) % 2 ? -.0625f : .0625f;
+    if (i == m - 2) return 1.f;
+    const int t = p + 1 - 8 - 8 * (p >= 121) - 8 * (p >= 362);
+    if (t <= 64) return 1.f;
+    if (t <= 128) return 1.f - 0x1p-18f;
+    if (t <= 256) return 1.f - 0x1p-17f;
+    if (t <= 272) return 1.f - 0x1p-16f;
+    if (t <= 288) return -1.f + 3 * 0x1p-16f;
+    if (t <= 416) return -1.f + 3 * 0x1p-17f;
+    if (t <= 480) return -1.f + 3 * 0x1p-18f;
+    return -1.f;
+}
+
 static int check_gram(int m, int k, enum gram_case kind)
 {
     ++cases_run;
-    const int lda = k + 3, ldb = m + 5, ldc = m + 7;
+    const int compact = kind == GRAM_TIES && m == 129;
+    const int lda = compact ? k : k + 3, ldb = compact ? m : m + 5, ldc = compact ? m : m + 7;
     float *a = matrix(m * lda), *b = matrix(k * ldb), *c = matrix(m * ldc);
     uint32_t seed = 17;
     for (int i = 0; i < m; ++i) {
@@ -511,6 +535,7 @@ static int check_gram(int m, int k, enum gram_case kind)
             float x = kind == GRAM_BIASED ? .875f + .125f * u : .5f * (u - .5f);
             if (kind == GRAM_LATE) x = gram_late_value(i, p);
             if (kind == GRAM_WITHIN) x = gram_within_value(i, p);
+            if (kind == GRAM_TIES) x = gram_tie_value(i, m, p);
             a[i * lda + p] = b[p * ldb + i] = x;
         }
     }
@@ -1035,9 +1060,11 @@ int main(void)
         !check(401, 1023, 511, 0, MIXED) || !check(402, 1025, 512, 1, MIXED) ||
         !check(403, 1537, 385, 0, MIXED) || !check(404, 2050, 389, 0, MIXED))
         return EXIT_FAILURE;
-    if (!check_edge_ties(384, 513, 0) || !check_edge_ties(400, 514, 0) ||
-        !check_edge_ties(385, 510, 1) || !check_edge_ties(386, 1023, 1) ||
-        !check_edge_ties(387, 1535, 1) || !check_edge_ties(385, 2049, 0))
+    if (!check_edge_ties(384, 513, STRIP_TIE) || !check_edge_ties(400, 514, STRIP_TIE) ||
+        !check_edge_ties(385, 510, BOTTOM_TIE) || !check_edge_ties(386, 1023, BOTTOM_TIE) ||
+        !check_edge_ties(387, 1535, BOTTOM_TIE) || !check_edge_ties(385, 2049, STRIP_TIE) ||
+        !check_edge_ties(384, 511, INTERIOR_TIE) || !check_edge_ties(96, 512, INTERIOR_TIE) ||
+        !check_edge_ties(119, 510, INTERIOR_TIE))
         return EXIT_FAILURE;
     /* Cross each split of the compact dot kernels, including the
        last full slab and its first incomplete successor. */
@@ -1096,7 +1123,8 @@ int main(void)
         return EXIT_FAILURE;
     if (!check_gram(131, 1031, GRAM_MIXED) || !check_gram(257, 513, GRAM_BIASED) ||
         !check_gram(131, 1031, GRAM_NEAR) || !check_gram(128, 2432, GRAM_LATE) ||
-        !check_gram(128, 8192, GRAM_WITHIN))
+        !check_gram(128, 8192, GRAM_WITHIN) || !check_gram(129, 511, GRAM_TIES) ||
+        !check_gram(192, 511, GRAM_TIES) || !check_gram(257, 511, GRAM_TIES))
         return EXIT_FAILURE;
     for (int group = 2; group <= 4; group += 2) {
         const char *key = group == 4 ? "hw.optional.arm.SME_I8I32" : "hw.optional.arm.SME_I16I32";
