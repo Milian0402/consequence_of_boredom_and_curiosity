@@ -788,12 +788,13 @@ COB_SME_INLINE void cob_sme_vector_tile(int rows, int groups, int columns, int k
    code between matrix-vector calls and one-row tails of larger tiles. */
 __attribute__((noinline)) static void cob_sme_vector_row(int n, int k, const float *a, int lda,
                                                          const float *b, int ldb, float *c,
-                                                         int ldc) __arm_streaming __arm_inout("za")
+                                                         int ldc, int chunk)
+    __arm_streaming __arm_inout("za")
 {
     const int prime = (size_t)n * k >= 14 * 1024 * 1024 / sizeof(float);
     /* Keep at most 128 terms in each bank of a full tile. With up
        to eight output groups, odd and even terms have separate banks. */
-    const int chunk = n <= 512 ? 256 : 128;
+    if (!chunk) chunk = n <= 512 ? 256 : 128;
     for (int p = 0; p < k;) {
         const int count = k - p < chunk ? k - p : chunk;
         int j = 0;
@@ -835,13 +836,13 @@ __attribute__((noinline)) static void cob_sme_vector_row(int n, int k, const flo
 
 COB_SME_INLINE void cob_sme_vector_rows(int rows, int n, int k, const float *a, int lda,
                                         const float *b, int ldb, float *c,
-                                        int ldc) __arm_streaming __arm_inout("za")
+                                        int ldc, int chunk) __arm_streaming __arm_inout("za")
 {
     /* Read B once for the entire row group. Use streaming loads and
        prefetch once its footprint approaches the shared cache size. */
     const int prime = (size_t)n * k >= (size_t)3 * 1024 * 1024;
+    if (!chunk) chunk = 256;
     for (int p = 0; p < k;) {
-        const int chunk = 256;
         const int count = k - p < chunk ? k - p : chunk;
         int j = 0;
         if (rows <= 2) {
@@ -1006,11 +1007,13 @@ COB_SME_INLINE void cob_sme_add_short_c(int m, int width, float *c, size_t strid
    before adding them to C, so very long products avoid a single chain. */
 COB_SME_INLINE void cob_sme_transposed_short_rows(int m, int n, int k, const float *a, int lda,
                                                   const float *b, int ldb, float *c, int ldc,
-                                                  int prime) __arm_streaming __arm_inout("za")
+                                                  int prime, int panel_depth)
+    __arm_streaming __arm_inout("za")
 {
     // Bound the transpose to 32 KiB, including when a small-stack thread calls us.
     enum { max_panel = 512 };
-    const int panel_depth = prime ? (n >= 1024 && ldb % 2048 == 0 ? 128 : 256) : max_panel;
+    if (!panel_depth)
+        panel_depth = prime ? (n >= 1024 && ldb % 2048 == 0 ? 128 : 256) : max_panel;
     const size_t gap = n < 1024 ? 64 : 192;
     _Alignas(64) float packed_a[max_panel * 16];
     for (size_t p = 0; p < (size_t)k; p += panel_depth) {
@@ -1028,7 +1031,8 @@ COB_SME_INLINE void cob_sme_transposed_short_rows(int m, int n, int k, const flo
                 if (j + gap + 64 <= (size_t)n)
                     next += j + gap;
                 else if (p + panel_depth + depth <= (size_t)k)
-                    next += (size_t)panel_depth * ldb + (j + gap - ((size_t)n / 64) * 64);
+                    next += (size_t)panel_depth * ldb +
+                            (n < 128 ? 0 : j + gap - ((size_t)n / 64) * 64);
                 cob_sme_short_k_core(depth, packed_a, here, ldb, mask, next);
                 cob_sme_add_short_c(m, width, c + j, ldc, p == 0);
             } else {
@@ -1039,38 +1043,40 @@ COB_SME_INLINE void cob_sme_transposed_short_rows(int m, int n, int k, const flo
     }
 }
 
-__arm_new("za") __arm_locally_streaming static int cob_sme_few_wide(int m, int n, int k,
-                                                                    const float *a, int lda,
-                                                                    const float *b, int ldb,
-                                                                    float *c, int ldc)
+/* A positive depth caps every FMA chain, including the final
+   incomplete tile. Zero requests the ordinary cache-based split. */
+__arm_new("za") __arm_locally_streaming __attribute__((visibility("hidden"))) int
+cob_sme_few_wide(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
+                 float *c, int ldc, int depth)
 {
-    if (svcntsw() != 16 || m < 1 || m > 16) {
+    if (svcntsw() != 16 || m < 1 || m > 16 || depth < 0 || depth > 256) {
         return 0;
     }
     /* Read B once for the full group. Prefetch near the L2 capacity.
        For five or six rows, the vector kernel remains competitive when
        the input stride is a multiple of 512 and the panel exceeds L2. */
     const size_t size = (size_t)n * k;
-    const int prime = m >= 5 && n >= 192 && size >= 3 * 1024 * 1024 &&
-                      (m >= 7 || size < 4 * 1024 * 1024 || n < 1024 || ldb % 512);
+    const int prime = m >= 5 &&
+                      (depth || (n >= 192 && size >= 3 * 1024 * 1024 &&
+                                 (m >= 7 || size < 4 * 1024 * 1024 || n < 1024 || ldb % 512)));
     if (prime || m > 8 || (m > 4 && size < 4 * 1024 * 1024)) {
-        cob_sme_transposed_short_rows(m, n, k, a, lda, b, ldb, c, ldc, prime);
+        cob_sme_transposed_short_rows(m, n, k, a, lda, b, ldb, c, ldc, prime, depth);
     } else if (m == 1) {
-        cob_sme_vector_row(n, k, a, lda, b, ldb, c, ldc);
+        cob_sme_vector_row(n, k, a, lda, b, ldb, c, ldc, depth);
     } else if (m == 2) {
-        cob_sme_vector_rows(2, n, k, a, lda, b, ldb, c, ldc);
+        cob_sme_vector_rows(2, n, k, a, lda, b, ldb, c, ldc, depth);
     } else if (m == 3) {
-        cob_sme_vector_rows(3, n, k, a, lda, b, ldb, c, ldc);
+        cob_sme_vector_rows(3, n, k, a, lda, b, ldb, c, ldc, depth);
     } else if (m == 4) {
-        cob_sme_vector_rows(4, n, k, a, lda, b, ldb, c, ldc);
+        cob_sme_vector_rows(4, n, k, a, lda, b, ldb, c, ldc, depth);
     } else if (m == 5) {
-        cob_sme_vector_rows(5, n, k, a, lda, b, ldb, c, ldc);
+        cob_sme_vector_rows(5, n, k, a, lda, b, ldb, c, ldc, depth);
     } else if (m == 6) {
-        cob_sme_vector_rows(6, n, k, a, lda, b, ldb, c, ldc);
+        cob_sme_vector_rows(6, n, k, a, lda, b, ldb, c, ldc, depth);
     } else if (m == 7) {
-        cob_sme_vector_rows(7, n, k, a, lda, b, ldb, c, ldc);
+        cob_sme_vector_rows(7, n, k, a, lda, b, ldb, c, ldc, depth);
     } else {
-        cob_sme_vector_rows(8, n, k, a, lda, b, ldb, c, ldc);
+        cob_sme_vector_rows(8, n, k, a, lda, b, ldb, c, ldc, depth);
     }
     return 1;
 }
@@ -1666,7 +1672,7 @@ int cob_sgemm_sme_few_rows(int m, int n, int k, const float *a, int lda, const f
        to four rows the vector path still wins on short, wide dots. */
     if (m >= 2 && m <= 16 && n >= 2 && n <= 64 && k >= 1 && (m >= 5 || n <= 32 || k >= 128))
         return cob_sme_narrow(m, n, k, a, lda, b, ldb, c, ldc, 512);
-    return cob_sme_few_wide(m, n, k, a, lda, b, ldb, c, ldc);
+    return cob_sme_few_wide(m, n, k, a, lda, b, ldb, c, ldc, 0);
 }
 
 int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,

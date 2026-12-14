@@ -336,6 +336,14 @@ static void *boundaries(void *unused)
     /* Three row tiles divide B in twelfths. Exercise both ends of a
        full-width panel and every possible leftover depth. */
     for (int k = 3072; k < 3084; ++k) check(33 + k % 16, 1024 + (k * 17) % 65, k);
+    for (int m = 1; m <= 16; ++m) {
+        check(m, 65, 1537);
+        check(m, 127, 2048);
+        check(m, 193, 769);
+    }
+    check(1, 1025, 1600);
+    check(2, 513, 1601);
+    check(4, 511, 2048);
     check(17, 512, 193);
     check(129, 1024, 768);
     check(64, 2048, 768);

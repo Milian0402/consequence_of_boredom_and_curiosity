@@ -24,7 +24,7 @@ extern int cob_sme_column_mass(const float *, size_t, size_t, size_t, float, uns
 extern int cob_sme_window_signs(const float *, size_t, size_t, uint32_t *);
 
 enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC, NEAR_ONE, SEPARATE, SWAPPED, BANDS,
-               SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN, BIASED, HALFWAY, HALF_VECTOR, LATE };
+               SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN, BIASED, HALFWAY, HALF_VECTOR, HALF_ROW, LATE };
 
 enum { rows = 17, cols = 19, guard = 29 };
 static size_t cases_run;
@@ -69,13 +69,14 @@ static float operand(enum fixture kind, int index, int p, int k, int right)
         v = (v ^ (v >> 16)) * 0x7feb352du;
         return (v >> 9) * 0x1p-23f;
     }
+    case HALF_ROW:
     case HALF_VECTOR:
     case HALFWAY: {
         /* Choose each increment halfway between successive results
            in a linear chain. Ties round up to an exact integer. */
         int scale = 1;
         while (scale <= p) scale *= 2;
-        if (!right) return 1.f;
+        if (!right) return kind == HALF_ROW ? .5f : 1.f;
         const float y = 1.f - scale * 0x1p-25f;
         return kind == HALF_VECTOR ? y * .5f : y;
     }
@@ -159,7 +160,8 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
                 if (kind == LATE && j > 0) expected = ref[i % rows][1];
                 int approximate = kind == PERIODIC || kind == NEAR_ONE || kind == BANDS ||
                                   kind == PULSES || kind == SIGNED_PULSES || kind == BIASED ||
-                                  kind == HALFWAY || kind == HALF_VECTOR || kind == LATE;
+                                  kind == HALFWAY || kind == HALF_VECTOR || kind == HALF_ROW ||
+                                  kind == LATE;
                 if (approximate ? !(fabs(actual - expected) <= .002) : actual != (float)expected) {
                     fprintf(stderr, "at (%d,%d) got %g, expected %g\n", i, j, actual, expected);
                     ok = 0;
@@ -933,6 +935,20 @@ int main(void)
     for (size_t t = 0; t < reductions; ++t)
         for (int n = 2; n <= 4; ++n)
             if (!check(33 + (int)t, n, boundaries[t], 0, HALFWAY)) return EXIT_FAILURE;
+    /* Stress the last slab on both sides of each cap. Include the
+       odd and even banks and partial 64-column groups. */
+    const int slabs[] = {512, 752, 768, 848, 928, 1184, 1408, 1536, 1600, 2048};
+    for (size_t t = 0; t < sizeof(slabs) / sizeof(*slabs); t++) {
+        for (int extra = 0; extra <= 1; extra++) {
+            const int k = slabs[t] + extra;
+            if (!check(5, 65, k, extra, HALFWAY) || !check(16, 129, k, 1 - extra, HALF_ROW))
+                return EXIT_FAILURE;
+            if (k >= 1536 && (!check(1, 257, k, extra, HALF_ROW) ||
+                              !check(1, 575, k, 1 - extra, HALF_ROW) ||
+                              !check(4, 511, k, extra, HALF_ROW)))
+                return EXIT_FAILURE;
+        }
+    }
     /* Direct reads of compact B around the panel capacity limits. */
     if (!check(17, 512, 193, 0, MIXED) || !check(170, 512, 768, 0, MIXED) ||
         !check(171, 512, 768, 0, MIXED) || !check(256, 1024, 767, 0, MIXED) ||

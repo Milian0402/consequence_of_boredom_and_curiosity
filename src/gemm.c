@@ -4178,6 +4178,8 @@ static int cob_sgemm_rowmajor_padded(
 #endif
 
 #if defined(COB_USE_SKINNY_GEMM) && defined(COB_USE_SME_FEW_ROWS)
+extern int cob_sme_few_wide(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
+                            float *c, int ldc, int depth);
 extern int cob_sgemm_sme_few_rows(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc);
 #elif defined(COB_USE_SKINNY_GEMM)
@@ -4567,6 +4569,9 @@ const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const f
         const int depth = cob_sme_narrow_depth(m, n, k, b, n, n);
         if (cob_neon_deep_shape(m, n, k, n, n, depth)) return "neon_deep_dots";
         if (depth) return "sme_column_dots";
+#if defined(COB_USE_SKINNY_GEMM) && defined(COB_USE_SME_FEW_ROWS)
+        if (cob_sme_row_depth(m, n, k, a, k)) return "sme_row_slabs";
+#endif
         const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, k, b, n, 0);
         cob_sme_fixed_format fmt;
         if (cob_sme_fixed_candidate(m, n, k, a, k, b, n, pattern, &fmt))
@@ -4801,6 +4806,10 @@ void cob_sgemm_rowmajor_base(
                 cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);
             return;
         }
+#if defined(COB_USE_SKINNY_GEMM) && defined(COB_USE_SME_FEW_ROWS)
+        const int slab = cob_sme_row_depth(m, n, k, a, lda);
+        if (slab && cob_sme_few_wide(m, n, k, a, lda, b, ldb, c, ldc, slab)) return;
+#endif
         /* For medium products the ordinary multiply brings the sign
            and magnitude windows into cache. Keep fixed-point and Gram
            candidates on their original path and finish both checks

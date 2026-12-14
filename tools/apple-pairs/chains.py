@@ -48,6 +48,26 @@ def bound(rows, depth):
     return partials + columns + merge + finish
 
 
+def row_bound(terms, depth, scale):
+    """Sum a sequence of short FMA chains into the output in binary32."""
+    # The one-row kernel can divide a slab into even and odd banks.
+    # Up to three remaining terms go to the even bank. When the odd
+    # bank is empty, the final add of zero is exact. Check every other
+    # length against the linear bound, including the cost of the add.
+    linear = [Fraction(0)]
+    for count in range(1, depth + 1):
+        linear.append(linear[-1] + error(count))
+        odd = 2 * (count // 4)
+        if odd and linear[odd] + linear[count - odd] + error(count) > linear[count]:
+            raise ValueError(f"row banks exceed the linear bound at {count}")
+    # Increasing K only adds terms or increases the final add bound,
+    # so it suffices to check the largest K at each depth. Half-size
+    # A scales every representable endpoint and bound by exactly 1/2.
+    total = sum(linear[min(depth, terms - p)] for p in range(0, terms, depth))
+    total += sum(error(min(terms, p + depth)) for p in range(depth, terms, depth))
+    return total / scale
+
+
 def narrow_bound(depth, parts, scale):
     """One to four compact columns, with each slab rounded to binary32."""
     # The first slab overwrites C. Subsequent slabs add to C in order.
@@ -110,6 +130,15 @@ def main():
         costs.append(cost)
     print(f"Linear FMA with half-sized prefix, 302 <= K <= 408, "
           f"absolute error <= {float(max(costs))!r}")
+    for terms, depth, scale in (
+        (512, 192, 1), (752, 128, 1), (848, 96, 1), (1184, 64, 1),
+        (768, 256, 2), (928, 192, 2), (1408, 128, 2), (1600, 96, 2), (2048, 64, 2),
+    ):
+        total = row_bound(terms, depth, scale)
+        if total > budget:
+            raise ValueError(f"row slabs at K={terms} exceed the budget")
+        print(f"Row slabs, K <= {terms}, depth {depth}, |A| <= {1 / scale:g}, "
+              f"absolute error <= {float(total)!r}")
     for rows, limit in ((64, 1088), (32, 1536), (16, 2048)):
         total = bound(rows, limit)
         if total > budget:

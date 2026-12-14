@@ -426,6 +426,32 @@ static inline int cob_sme_half_input(const float *b, size_t count, int columns)
                        : !cob_sme_over(b, count, limit);
 }
 
+#if defined(COB_USE_SKINNY_GEMM) && defined(COB_USE_SME_FEW_ROWS)
+/* For wide products a short slab can cost less than the tests for
+   correlated inputs. With |A|, |B| <= 1, each cap bounds the sum of
+   all FMA and combination errors. See tools/apple-pairs/chains.py. */
+static int cob_sme_row_depth(int m, int n, int k, const float *a, int lda)
+{
+    if (m > COB_SKINNY_GEMM_MAX_ROWS || n <= 64 || k < 512 || k > 2048 ||
+        (m <= 4 && k <= 1536))
+        return 0;
+    const int half = lda == k ? cob_sme_half_input(a, (size_t)m * k, k)
+                              : cob_sme_peak_below(a, m, k, lda, 0x1.000002p-1f);
+    if (half) {
+        if (k <= 768) return 256;
+        if (k <= 928) return 192;
+        if (k <= 1408) return 128;
+        if (k <= 1600) return 96;
+        return 64;
+    }
+    if (k <= 512) return 192;
+    if (k <= 752) return 128;
+    if (k <= 848) return 96;
+    if (k <= 1184) return 64;
+    return 0;
+}
+#endif
+
 static int cob_sme_narrow_depth(int m, int n, int k, const float *b, int ldb, int ldc)
 {
     if (n < 2 || n > 4 || ldb != n || ldc != n) return 0;
