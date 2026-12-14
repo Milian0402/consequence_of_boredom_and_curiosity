@@ -194,7 +194,7 @@ $(error COB_ENABLE_X86_STREAM_B must be ON or OFF)
 endif
 
 COB_AUX_OBJS = $(STREAM_B_OBJS) $(HK_RAGGED_OBJ)
-NATIVE_KERNEL_HEADERS := src/cob_sme_plan.h src/cob_sme_accuracy.inc src/cob_sme_signs.inc src/cob_sme_ratios.inc src/cob_neon_tiny.inc src/cob_stream_b_dispatch.inc src/cob_cblas_leaf.inc src/cob_openblas_winograd.inc src/cob_hk15.inc src/cob_hk15_ragged.h third_party/fast-matmul/hk233.inc src/cob_n2_small.inc src/cob_blocked_leaf.inc src/cob_x86_cache_edge.inc src/cob_short_axes.inc src/cob_fused_strassen.inc src/cob_small_x86.inc src/cob_few_row_panel.inc
+NATIVE_KERNEL_HEADERS := src/cob_sme_plan.h src/cob_sme_accuracy.inc src/cob_sme_signs.inc src/cob_sme_ratios.inc src/cob_neon_tiny.inc src/cob_neon_deep.inc src/cob_stream_b_dispatch.inc src/cob_cblas_leaf.inc src/cob_openblas_winograd.inc src/cob_hk15.inc src/cob_hk15_ragged.h third_party/fast-matmul/hk233.inc src/cob_n2_small.inc src/cob_blocked_leaf.inc src/cob_x86_cache_edge.inc src/cob_short_axes.inc src/cob_fused_strassen.inc src/cob_small_x86.inc src/cob_few_row_panel.inc
 LIB_OBJ := $(BUILD_DIR)/gemm.o
 TEST_BIN := $(BUILD_DIR)/cob_gemm_test
 STRASSEN_TEST_OBJ := $(BUILD_DIR)/gemm_strassen_test.o

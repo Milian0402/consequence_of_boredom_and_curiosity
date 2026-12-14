@@ -83,6 +83,16 @@ def column_bound(depth, parts, scale):
     return (parts * unmerged + wide + error(terms)) / scale
 
 
+def direct_bound(terms):
+    """Widen both FP32 operands before multiplying them."""
+    # Each first FMA into zero is exact. Only K-1 additions or FMAs
+    # can round in this tree. Unit inputs keep each subtotal within
+    # the exactly representable integer endpoints +/- K. Round once
+    # more to binary32 at the end.
+    assert 0 < terms <= 65536
+    return Fraction(terms * (terms - 1), 1 << 53) + error(terms)
+
+
 def main():
     budget = Fraction(2, 1000)
     linear = sum(error(t) for t in range(1, 302))
@@ -105,6 +115,10 @@ def main():
         if total > budget:
             raise ValueError(f"{rows} rows at K={limit} exceed the budget")
         print(f"{rows} rows, K <= {limit}, absolute error <= {float(total)!r}")
+    total = direct_bound(65536)
+    if total > budget:
+        raise ValueError("direct dot at K=65536 exceeds the budget")
+    print(f"Direct FP64 dot, K <= 65536, absolute error <= {float(total)!r}")
     for label, fn, cases in (
         ("Two to four columns", narrow_bound, ((1024, 3, 1), (512, 7, 1), (2048, 2, 2), (1024, 6, 2))),
         ("Two to four columns with FP64 sum", wide_narrow_bound,

@@ -4445,6 +4445,7 @@ extern int cob_sme_few_columns(int m, int n, int k, const float *a, int lda, con
 
 #include "cob_sme_accuracy.inc"
 #include "cob_neon_tiny.inc"
+#include "cob_neon_deep.inc"
 
 static int cob_sme_compact_candidate(int m, int n, int k)
 {
@@ -4563,7 +4564,9 @@ const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const f
 #endif
     if (cob_sme_check_shape(m, n, k, n, n)) {
         if (cob_sme_column_group(n, k, b, n, n)) return "sme_long_column";
-        if (cob_sme_narrow_depth(m, n, k, b, n, n)) return "sme_column_dots";
+        const int depth = cob_sme_narrow_depth(m, n, k, b, n, n);
+        if (cob_neon_deep_shape(m, n, k, n, n, depth)) return "neon_deep_dots";
+        if (depth) return "sme_column_dots";
         const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, k, b, n, 0);
         cob_sme_fixed_format fmt;
         if (cob_sme_fixed_candidate(m, n, k, a, k, b, n, pattern, &fmt))
@@ -4789,6 +4792,10 @@ void cob_sgemm_rowmajor_base(
         const int group = cob_sme_column_group(n, k, b, ldb, ldc);
         if (group && cob_sme_long_column(m, k, a, lda, b, c, group)) return;
         const int depth = cob_sme_narrow_depth(m, n, k, b, ldb, ldc);
+        if (cob_neon_deep_shape(m, n, k, ldb, ldc, depth)) {
+            cob_neon_deep_dots(m, n, k, a, lda, b, c);
+            return;
+        }
         if (depth) {
             if (!cob_sme_few_columns(m, n, k, a, lda, b, c, depth))
                 cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);

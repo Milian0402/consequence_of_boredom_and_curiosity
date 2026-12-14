@@ -446,6 +446,17 @@ static int cob_sme_narrow_depth(int m, int n, int k, const float *b, int ldb, in
     return k <= 7296 && (m <= 4 || n == 2) ? 128 : 0;
 }
 
+/* For a few long dots, widen the inputs and work directly in
+   registers. Prefer the packed path when its longer slabs amortize
+   the cost of the horizontal sums over at least three rows. */
+static inline int cob_neon_deep_shape(int m, int n, int k, int ldb, int ldc, int depth)
+{
+    if (k <= 6144 || k > 65536 || n > 4 || m > 8 || ldb != n || ldc != n) return 0;
+    if (n == 1) return cob_sme_dot_column(n) && m <= 4 && k > 8192;
+    if (m > 4 && n != 2) return 0;
+    return depth <= 128 || m <= 2;
+}
+
 /* The last four partial sums per row are combined in FP64. For a
    half-sized vector the 1024-term slabs can run to twice the depth.
    Return zero to use the usual input checks and long-dot safeguards. */

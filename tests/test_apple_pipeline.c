@@ -920,6 +920,20 @@ int main(void)
     if (!check(1, 4, 7296, 0, HALFWAY) || !check(4, 3, 7295, 0, HALFWAY) ||
         !check(16, 4, 12544, 0, HALF_VECTOR))
         return EXIT_FAILURE;
+    /* Direct FP64 sums include one to four rows per block, short
+       final vectors, and the transition back to the general path. */
+    const int deep_dots[] = {6145, 7297, 8193, 12545, 16383, 16384, 16385, 65535, 65536};
+    for (size_t t = 0; t < sizeof(deep_dots) / sizeof(*deep_dots); ++t) {
+        for (int n = 1; n <= 4; ++n) {
+            if (!check(1, n, deep_dots[t], 0, HALFWAY) ||
+                !check(3, n, deep_dots[t], 0, MIXED) ||
+                !check(n == 2 ? 8 : 4, n, deep_dots[t], 0, MIXED))
+                return EXIT_FAILURE;
+        }
+    }
+    if (!check(9, 2, 12545, 0, MIXED) || !check(5, 3, 16385, 0, HALFWAY) ||
+        !check(4, 4, 65537, 0, MIXED))
+        return EXIT_FAILURE;
     const int long_dots[] = {4095, 4096, 4097, 5123, 5632, 5633, 7936, 7937, 8192, 8193};
     const size_t vectors = sizeof(long_dots) / sizeof(*long_dots);
     for (size_t t = 0; t < vectors; ++t) {

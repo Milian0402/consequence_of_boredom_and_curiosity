@@ -268,6 +268,13 @@ static void *boundaries(void *unused)
             check(i, n, 12528 + i);
         }
     }
+    /* Every tail length in the direct FP64 reductions, including
+       the interleaved loads for a three-column input. */
+    for (int n = 1; n <= 4; ++n) {
+        for (int t = 0; t < 16; ++t)
+            for (int m = 1; m <= (n == 2 ? 8 : 4); ++m)
+                check(m, n, 16384 - t);
+    }
     for (int d = 0; d < 64; ++d) check_fixed_edges(128 + d % 16, 128 + d, 512 + (d * 17) % 64);
     /* Mask the last vector for contiguous B and strided A prefixes. */
     check(65, 123, 302);
