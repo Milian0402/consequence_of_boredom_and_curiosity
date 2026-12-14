@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Check a hidden dot that changes character after an ordinary prefix.
+
+The tails and linked suites repeat background vectors. Four reference
+dots cover every entry. The independent suite uses distinct background
+entries. Check the planted dot for accuracy and every output for finiteness.
+In each case the reference uses exact binary64 products and math.fsum.
+"""
+import argparse
+import csv
+import math
+from pathlib import Path
+import sys
+
+import numpy as np
+
+from outliers import evaluate
+from rounding import library
+
+
+def tails():
+    """Short runs or a step to a sustained plateau after ordinary values."""
+    rng = np.random.default_rng(11630947)
+    shapes = [(1, 257), (1, 512), (1, 513), (1, 1024), (1, 1237), (2, 384), (4, 257),
+              (5, 65), (8, 513), (9, 193), (15, 117), (16, 255), (17, 513), (31, 33),
+              (32, 96), (33, 248), (64, 4), (67, 87), (94, 31), (99, 183), (128, 128),
+              (173, 68), (176, 256), (257, 256), (33, 1025), (96, 512)]
+    for k in (309, 351, 381, 409, 432, 475, 511, 512, 513, 577, 643, 704, 767, 768,
+              866, 1024, 1137, 1473, 1536, 1789, 2048, 2713, 3584, 4095, 4111, 5120):
+        p = np.arange(k)
+        x, y = rng.random((2, k), dtype=np.float32) - .5
+        a = (1. - (p & 3) * 2.**-10).astype(np.float32)
+        b = np.full(k, 1. - 2.**-16, dtype=np.float32)
+        one = np.ones(k, dtype=np.float32)
+        random = rng.random(k, dtype=np.float32)
+        flip = np.where(p < k // 2, 1., -1.).astype(np.float32)
+        sign = np.where(random < .5, 1., -1.).astype(np.float32)
+        for start in (8, 32, 64, k // 4):
+            keep = p < start
+            tail = np.where(keep, 0., a)
+            active = np.where(keep, x, a)
+            data = [
+                ("gate", x, (p < 32).astype(np.float32), tail, b),
+                ("rise", x, y, active, np.where(keep, y, b)),
+                ("weak", x, y, np.where(keep, x, b), np.where(keep, y, a)),
+                ("pair", x, y, active * sign, b * sign),
+                ("wave", x, y, active * sign, b * sign * flip),
+                ("plain", x, y, np.where(keep, x, one), np.where(keep, y, b)),
+                ("flat", x, y, np.where(keep, x, one - 2.**-14), np.where(keep, y, one - 2.**-17)),
+                ("bias", x, y, np.where(keep, x, one - 2.**-13), np.where(keep, y, one - 2.**-18)),
+                ("lift", x, y, np.where(keep, x, one - .02*random), np.where(keep, y, b)),
+            ]
+            if k >= 1024:
+                data += [
+                    ("merge", x, y, np.where(keep, x, one - 2.**-14),
+                     np.where(keep, y, one - 2.**-17) * flip),
+                    ("lag", x, y, active, b * flip),
+                ]
+            for tag, u, v, left, right in data:
+                for m, n in shapes:
+                    row, col = (m - 1, 0) if tag == "gate" else (m // 3, n // 3)
+                    yield f"{tag}_{start}", m, n, u, v, row, col, left, right
+
+
+def linked():
+    """Correlate products through reciprocal magnitudes and independent signs."""
+    rng = np.random.default_rng(12891183)
+    shapes = ((1, 130), (2, 67), (4, 191), (5, 47), (17, 63), (33, 99), (33, 4),
+              (32, 6), (44, 207), (55, 68), (131, 131))
+    levels = (.953125, .84375, .75, .625, .5, .3984375, .328125, .25, .1875, .125, .0625, .03125)
+    for k in (379, 471, 512, 635, 705, 767, 832, 951, 999, 1023, 1024, 1136, 1287, 1417,
+              1536, 1859, 2048, 2237, 2559, 2711, 3072, 4095, 4096, 6143, 8193, 11136,
+              16384, 28375, 44672, 65536):
+        p = np.arange(k)
+        sign = np.where(rng.random(k, dtype=np.float32) >= .5, 1., -1.).astype(np.float32)
+        u, v, w, t = rng.random((4, k), dtype=np.float32)
+        x, y = u - .5, v - .5
+        signs = (sign, np.sign(x), np.ones(k, dtype=np.float32),
+                 np.where(p % 4 == 0, -1., 1.).astype(np.float32),
+                 np.where(t > .055, 1., -1.).astype(np.float32),
+                 np.where(p % 59 < 35, 1., -1.).astype(np.float32))
+        trials = 1680 if k <= 1536 else 960 if k <= 4096 else 480 if k <= 16384 else 160
+        for index in range(trials):
+            m, n = shapes[int(rng.integers(len(shapes)))]
+            row, col = int(rng.integers(m)), int(rng.integers(n))
+            level = rng.choice(levels[:6] if k <= 768 else levels[:9] if k <= 1536 else levels)
+            end = int(rng.integers(0, 5))
+            turn = k * (.5, .5, .63, .875, 1)[end]
+            direction = np.where(p < turn, 1., -1.).astype(np.float32)
+            start = int(rng.choice((0, 8, 32, 64, 96, 129, k // 4, k // 3)))
+            style = int(rng.integers(0, 6))
+            mask = p < start
+            if style == 1:
+                mask |= p > k - 96
+            elif style == 2:
+                mask |= (p % 7) == 4
+            elif style == 3:
+                mask |= t < .12
+            elif style == 4:
+                mask |= abs(p - (k*3//8 + 24)) <= 32
+            elif style == 5:
+                mask |= (p % 19) == 1
+            j = int(rng.integers(0, 6))
+            # Each selected product is close to a fixed level. The small
+            # offset can round in the same direction for thousands of terms.
+            exponent = max(0, int(np.log2(k * level)))
+            ratio = int(rng.integers(0, 4))
+            eps = 2.**(exponent - ratio - 24)
+            ax = (level + .0001 + (.9999 - level) * w).astype(np.float32)
+            by = ((direction * level - eps) / ax).clip(-1, 1).astype(np.float32)
+            if index & 1:
+                ax, by = by, ax
+            x0, y0 = (x*2, y*2) if index % 3 == 0 else (x, y)
+            left = np.where(mask, x0, signs[j] * ax).astype(np.float32)
+            right = np.where(mask, y0, signs[j] * by).astype(np.float32)
+            name = f"linked_{style}_{j}_{start}_{end}_{level:.7g}_{ratio}_{index}"
+            yield name, m, n, x0, y0, row, col, left, right
+
+
+def independent(count=4608, seed=277841):
+    """Use a separate random background at every matrix entry."""
+    rng = np.random.default_rng(seed)
+    shapes = (
+        (1, 1207), (3, 72), (4, 137), (5, 47), (7, 129), (15, 300), (16, 192),
+        (17, 63), (19, 259), (33, 75), (32, 64), (31, 128), (45, 64), (119, 19),
+        (128, 17), (128, 128), (128, 143), (176, 171), (192, 142), (231, 159),
+        (272, 319), (432, 307), (513, 512), (578, 717), (728, 564), (940, 832),
+        (1024, 669), (1232, 418), (1283, 234), (1576, 172), (2681, 128), (4555, 53),
+    )
+    ranges = ((325, 510), (511, 768), (769, 1024), (1025, 1536), (1537, 2304),
+              (2305, 3072), (3073, 4096), (4097, 8200), (8201, 16400))
+    weights = (.04, .12, .17, .14, .16, .14, .10, .07, .06)
+    fixed = (512, 768, 1024, 1152, 1536, 1984, 2559, 3072, 4095, 4096, 6176, 8191, 16384)
+    for index in range(count):
+        r = np.random.default_rng(4493 * index + seed * 3)
+        band = rng.choice(len(ranges), p=weights)
+        k = int(r.integers(*ranges[band]))
+        if index % 6 == 0:
+            k = fixed[int(r.integers(len(fixed)))]
+        subset = shapes if k <= 1536 else shapes[:-5] if k <= 4096 else shapes[:20]
+        m, n = subset[int(r.integers(len(subset)))]
+        row, col = int(r.integers(m)), int(r.integers(n))
+        start = int(r.integers(0, k // 3))
+        turn = float(r.choice((1., 1., .5, .5, .5, .63, .875)))
+        level = round(float(r.uniform(.18 if k <= 2304 else .06, .985)) * 128) / 128
+        if k <= 768:
+            level = round(float(r.uniform(.65, .998)) * 256) / 256
+        bit = int(np.log2(k * level)) - int(r.integers(24, 28))
+        p = np.arange(k)
+        style = int(r.integers(6))
+        mask = p < start
+        if style == 1:
+            mask |= r.random(k) < r.uniform(.005, .20)
+        elif style == 2:
+            mask |= (p + int(r.integers(k))) % int(r.integers(4, 21)) == 0
+        elif style == 3:
+            mask |= abs(p - k * float(r.random())) < r.uniform(8, k / 8)
+        elif style == 4:
+            mask |= abs(p - 3 * k / 8) < r.uniform(8, 80)
+        elif style == 5:
+            mask |= abs(p - 9 * k / 16) < r.uniform(8, 80)
+        signal = int(r.integers(6))
+        if signal == 0:
+            sign = np.ones(k)
+        elif signal == 1:
+            sign = np.where(r.random(k) < .05, -1., 1.)
+        elif signal == 2:
+            sign = np.where(p % 7 < 3, 1., -1.)
+        else:
+            sign = np.where(r.random(k) < .5, -1., 1.)
+        direction = np.where(p < k * turn, 1., -1.)
+        x = (level + .0001 + (.9999 - level) * r.random(k)).astype(np.float32)
+        y = ((direction * level - 2.**bit) / x).clip(-1, 1).astype(np.float32)
+        if index % 2:
+            x, y = y, x
+        amplitude = 1. if index % 3 else .5
+        a = r.random((m, k), dtype=np.float32) * (2 * amplitude) - amplitude
+        b = r.random((k, n), dtype=np.float32) * (2 * amplitude) - amplitude
+        a[row, ~mask] = (sign * x)[~mask]
+        b[~mask, col] = (sign * y)[~mask]
+        name = f"mult_{index}_{style}_{signal}_{turn}_{level}_{-bit}_{amplitude}"
+        yield name, a, b, row, col
+
+
+def check_target(methods, case, a, b, row, col):
+    """Check all entries for finiteness and the planted dot for accuracy."""
+    m, k = a.shape
+    n = b.shape[1]
+    answer = np.empty((m, n), dtype=np.float32)
+    expected = math.fsum(a[row].astype(np.float64) * b[:, col])
+    for name, fn in methods.items():
+        answer.fill(np.nan)
+        fn(m, n, k, a.ctypes.data, k, b.ctypes.data, n, answer.ctypes.data, n)
+        actual = float(answer[row, col])
+        error = abs(actual - expected) if np.isfinite(answer).all() else math.inf
+        yield case, m, n, k, row, col, name, expected, actual, error, int(error <= .002)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("--before", type=Path, help="another shared library for comparison")
+    parser.add_argument("--suite", choices=("tails", "linked", "independent"), required=True)
+    parser.add_argument("--seed", type=int, help="override the independent suite seed")
+    parser.add_argument("--count", type=int, help="override the independent suite size")
+    args = parser.parse_args()
+    optional = {k: v for k, v in vars(args).items() if k in ("seed", "count") and v is not None}
+    if args.suite == "independent":
+        if optional.get("seed", 0) < 0 or optional.get("count", 1) < 1:
+            parser.error("use a non-negative seed and a positive count")
+        cases, check = independent(**optional), check_target
+    else:
+        if optional:
+            parser.error("--seed and --count only apply to the independent suite")
+        cases, check = (tails() if args.suite == "tails" else linked()), evaluate
+    methods = {}
+    if args.before:
+        methods["before"] = library(args.before)
+    methods["cob"] = library(args.build / "cob.dylib")
+    out = csv.writer(sys.stdout, lineterminator="\n")
+    out.writerow("test m n k row col name target actual max_error passed".split())
+    bad = dict.fromkeys(methods, 0)
+    count = 0
+    for case in cases:
+        count += 1
+        for result in check(methods, *case):
+            out.writerow(result)
+            bad[result[6]] += 1 - result[-1]
+    print(f"{count} products per method, failures {bad}", file=sys.stderr)
+    return int(bad["cob"] > 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

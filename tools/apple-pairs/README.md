@@ -109,7 +109,7 @@ python3 tools/apple-pairs/patterns.py build/followup --earlier build/initial \
     --corrected build/corrected.dylib > build/patterns.csv
 ```
 
-[Outlier cases](outliers.py) replace a single row and column in a signed or ramp product. The replacements include alternating zeros, short periods and long runs surrounded by ordinary values. Each element is checked against one of four independently summed dot products. The comparison build predates the extra check at the ends of each row and column. The separate [rounding bound](chains.py) uses rational arithmetic to add half-ulp bounds over each short one-column tile and over linear chains with or without a smaller initial segment. It assumes round-to-nearest, input magnitudes at most one, a fused multiply-add for each term and the exact operation order in the kernel.
+[Outlier cases](outliers.py) replace a single row and column in a signed or ramp product. The replacements include alternating zeros, short periods and long runs surrounded by ordinary values. Each element is checked against one of four independently summed dot products. The comparison build predates the extra check at the ends of each row and column. The separate [rounding bound](chains.py) uses rational arithmetic to add half-ulp bounds over each short dot-product tile and over linear chains with or without a smaller initial segment. It assumes round-to-nearest, input magnitudes at most one, a fused multiply-add for each term and the exact operation order in the kernel.
 
 ```sh
 mkdir -p build/before
@@ -118,6 +118,22 @@ make -C build/before COB_STRASSEN_SME=ON all
 cc -dynamiclib build/before/build/gemm.o build/before/build/strassen_sme_leaf.o -o build/before.dylib
 python3 tools/apple-pairs/outliers.py build/followup --before build/before.dylib > build/outliers.csv
 python3 tools/apple-pairs/chains.py
+```
+
+[Transition cases](transitions.py) start one dot product with ordinary data, then switch to repeated values or to terms with nearly reciprocal magnitudes. Small errors can build up as the products round in the same direction. Some cases interrupt the pattern, change sign, or end with another ordinary section.
+
+- `tails` checks all outputs of 26,624 products. The inserted vectors include runs, gradual drift and cancellation.
+- `linked` checks all outputs of 35,280 products. Each input can have substantial variation even as the magnitude of the product stays almost constant.
+- `independent` generates 4,608 products with a separate random background at each entry. It checks the planted dot for accuracy and the entire output for finiteness. Use `--seed` and `--count` to draw another set.
+
+Each reference dot uses binary64 products and `math.fsum`. The two exhaustive checks repeat background rows and columns, so four reference dots cover every entry. The optional `--before` argument adds a comparison on the same buffers. Only errors in the new build affect the exit status.
+
+```sh
+for suite in tails linked independent
+do
+    python3 tools/apple-pairs/transitions.py build/followup --suite "$suite" \
+        --before build/before.dylib > "build/$suite.csv" || exit 1
+done
 ```
 
 [Paired vectors](correlated.py) share signs, short periods or quantized magnitudes. They check both orientations of a hard dot between otherwise ordinary rows and columns. The reference sums products with `math.fsum`.
