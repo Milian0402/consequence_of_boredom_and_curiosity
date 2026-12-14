@@ -252,6 +252,19 @@ static void *boundaries(void *unused)
         check(m, 1, 1536 - m % 65);
     }
     check(3072, 1, 1024);
+    /* Short output tiles and partial slabs with the final row or
+       column against an inaccessible page. B is bounded by 1/2. */
+    for (int i = 1; i <= 16; ++i) {
+        check(i, 1, 4095 + i);
+        check(16 + i, 1, 8193 - i);
+        for (int n = 2; n <= 4; ++n) {
+            check(i, n, 127 + i);
+            check(i, n, 2048 + i);
+            check(i, n, 3072 + i);
+            check(i, n, 4097 - i);
+            check(i, n, 6145 - i);
+        }
+    }
     for (int d = 0; d < 64; ++d) check_fixed_edges(128 + d % 16, 128 + d, 512 + (d * 17) % 64);
     /* Mask the last vector for contiguous B and strided A prefixes. */
     check(65, 123, 302);

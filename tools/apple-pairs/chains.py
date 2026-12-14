@@ -48,6 +48,31 @@ def bound(rows, depth):
     return partials + columns + merge + finish
 
 
+def narrow_bound(depth, parts, scale):
+    """One to four compact columns, with each slab rounded to binary32."""
+    # The first slab overwrites C. Subsequent slabs add to C in order.
+    # With |B| <= 1/2, each endpoint t/2 is exactly representable and
+    # half the original spacing bound suffices at each step, including
+    # for subnormal partial sums. No rescaling of the actual data is used.
+    slabs = parts * bound(16, depth)
+    combine = sum(error(depth * t) for t in range(2, parts + 1))
+    return (slabs + combine) / scale
+
+
+def column_bound(depth, parts, scale):
+    """One column, with the final four vectors per slab added in binary64."""
+    # Each input to the four-way fold is a binary32 number and widens
+    # exactly. Replace the three binary32 additions in bound() with
+    # a conservative allowance for all additions in binary64.
+    unmerged = bound(16, depth) - 2 * error(depth // 2) - error(depth)
+    terms = parts * depth
+    assert terms <= 8192
+    # Even a left-to-right sum uses at most 4 * parts binary64 adds,
+    # each on a partial sum bounded by the represented term count.
+    wide = Fraction(4 * parts * terms, 1 << 53)
+    return (parts * unmerged + wide + error(terms)) / scale
+
+
 def main():
     budget = Fraction(2, 1000)
     linear = sum(error(t) for t in range(1, 302))
@@ -70,6 +95,16 @@ def main():
         if total > budget:
             raise ValueError(f"{rows} rows at K={limit} exceed the budget")
         print(f"{rows} rows, K <= {limit}, absolute error <= {float(total)!r}")
+    for label, fn, cases in (
+        ("Two to four columns", narrow_bound, ((1024, 3, 1), (512, 7, 1), (2048, 2, 2), (1024, 6, 2))),
+        ("One column", column_bound, ((1024, 4, 1), (512, 11, 1), (256, 31, 1), (1024, 8, 2))),
+    ):
+        for depth, parts, scale in cases:
+            total = fn(depth, parts, scale)
+            if total > budget:
+                raise ValueError(f"{label} at {parts} x {depth} exceed the budget")
+            print(f"{label}, K <= {parts * depth} ({parts} x {depth}), "
+                  f"|B| <= {1 / scale:g}, absolute error <= {float(total)!r}")
 
 
 if __name__ == "__main__":

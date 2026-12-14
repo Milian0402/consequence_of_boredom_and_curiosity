@@ -11,9 +11,13 @@ static inline int cob_sme_dot_column(int n)
 #endif
 }
 
-static int cob_sme_check_depth(int n, int k)
+static int cob_sme_check_shape(int m, int n, int k, int ldb, int ldc)
 {
-    return k >= (cob_sme_dot_column(n) ? COB_SME_COLUMN_SCAN : COB_SME_DOT_SCAN);
+    if (k >= (cob_sme_dot_column(n) ? COB_SME_COLUMN_SCAN : COB_SME_DOT_SCAN)) return 1;
+    /* For short compact products with few rows the dot tiles can
+       already save a pass over B. Keep tiny cases on the vector path. */
+    return m <= 16 && (n == 2 || n == 3) && ldb == n && ldc == n &&
+           (k >= 128 || (k >= 64 && m >= 4));
 }
 
 /* A single output row cannot amortize building a table of samples
@@ -406,6 +410,37 @@ static inline int cob_sme_over(const float *out, size_t count, float bound)
     for (; i < count; ++i)
         if (__builtin_fabsf(out[i]) >= bound) return 1;
     return 0;
+}
+
+/* Short sums can skip the pattern scan altogether. For the longer
+   ones, trade off an extra pass over B against shorter dot products.
+   Each limit includes the cost of combining partial results in C.
+   See tools/apple-pairs/chains.py for the unit-input bounds. */
+static inline int cob_sme_half_input(const float *b, size_t count)
+{
+    return vmaxvq_f32(vabsq_f32(vld1q_f32(b))) <= .5f && !cob_sme_over(b, count, 0x1.000002p-1f);
+}
+
+static int cob_sme_narrow_depth(int m, int n, int k, const float *b, int ldb, int ldc)
+{
+    if (n < 2 || n > 4 || ldb != n || ldc != n) return 0;
+    if (k <= 2048) return 2048;
+    if (k <= 3072 && m <= 128) return 1024;
+    if (k <= 3584 && m <= 32) return 512;
+    if ((k <= 4096 || (m <= 16 && k <= 6144)) && cob_sme_half_input(b, (size_t)k * n))
+        return k <= 4096 ? 2048 : 1024;
+    return 0;
+}
+
+/* The last four partial sums per row are combined in FP64. For a
+   half-sized vector the 1024-term slabs can run to twice the depth.
+   Return zero to use the usual input checks and long-dot safeguards. */
+static int cob_sme_column_group(int n, int k, const float *b, int ldb, int ldc)
+{
+    if (!cob_sme_dot_column(n) || ldb != 1 || ldc != 1 || k < 4096 || k > 8192) return 0;
+    if (k == 4096 || cob_sme_half_input(b, k)) return 1024;
+    if (k <= 5632) return 512;
+    return k <= 7936 ? 256 : 0;
 }
 
 #include "cob_sme_signs.inc"

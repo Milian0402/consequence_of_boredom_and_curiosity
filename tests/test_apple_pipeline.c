@@ -23,7 +23,7 @@ extern int cob_sme_column_signs(const float *, size_t, size_t, uint64_t *);
 extern int cob_sme_window_signs(const float *, size_t, size_t, uint32_t *);
 
 enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC, NEAR_ONE, SEPARATE, SWAPPED, BANDS,
-               SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN, BIASED, HALFWAY, LATE };
+               SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN, BIASED, HALFWAY, HALF_VECTOR, LATE };
 
 enum { rows = 17, cols = 19, guard = 29 };
 
@@ -67,12 +67,15 @@ static float operand(enum fixture kind, int index, int p, int k, int right)
         v = (v ^ (v >> 16)) * 0x7feb352du;
         return (v >> 9) * 0x1p-23f;
     }
+    case HALF_VECTOR:
     case HALFWAY: {
         /* Choose each increment halfway between successive results
            in a linear chain. Ties round up to an exact integer. */
         int scale = 1;
         while (scale <= p) scale *= 2;
-        return right ? 1.f - scale * 0x1p-25f : 1.f;
+        if (!right) return 1.f;
+        const float y = 1.f - scale * 0x1p-25f;
+        return kind == HALF_VECTOR ? y * .5f : y;
     }
     case LATE:
         if (!right) return p < 8 ? 0.f : 1.f - (p & 3) * 0x1p-10f;
@@ -153,7 +156,7 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
                 if (kind == LATE && j > 0) expected = ref[i % rows][1];
                 int approximate = kind == PERIODIC || kind == NEAR_ONE || kind == BANDS ||
                                   kind == PULSES || kind == SIGNED_PULSES || kind == BIASED ||
-                                  kind == HALFWAY || kind == LATE;
+                                  kind == HALFWAY || kind == HALF_VECTOR || kind == LATE;
                 if (approximate ? !(fabs(actual - expected) <= .002) : actual != (float)expected) {
                     fprintf(stderr, "at (%d,%d) got %g, expected %g\n", i, j, actual, expected);
                     ok = 0;
@@ -885,6 +888,27 @@ int main(void)
     for (size_t t = 0; t < reductions; ++t)
         for (int n = 2; n <= 4; ++n)
             if (!check(33 + (int)t, n, boundaries[t], 0, HALFWAY)) return EXIT_FAILURE;
+    /* Cross each split of the compact dot kernels, including the
+       last full slab and its first incomplete successor. */
+    const int short_dots[] = {301, 302, 1088, 1089, 2048, 2049, 3072, 3073, 3584, 3585, 4096,
+                              4097, 6144, 6145};
+    const size_t narrow = sizeof(short_dots) / sizeof(*short_dots);
+    for (size_t t = 0; t < narrow; ++t) {
+        const int rows = 1 + (int)t;
+        for (int n = 2; n <= 4; ++n) {
+            if (!check(rows, n, short_dots[t], 0, HALFWAY) ||
+                !check(17 - rows, n, short_dots[t], 0, HALF_VECTOR))
+                return EXIT_FAILURE;
+        }
+    }
+    const int long_dots[] = {4095, 4096, 4097, 5123, 5632, 5633, 7936, 7937, 8192, 8193};
+    const size_t vectors = sizeof(long_dots) / sizeof(*long_dots);
+    for (size_t t = 0; t < vectors; ++t) {
+        if (!check(15 + (int)t, 1, long_dots[t], 0, HALFWAY) ||
+            !check(9 + (int)t, 1, long_dots[t], 0, HALF_VECTOR) ||
+            !check(769 + (int)t, 1, long_dots[t], 0, BIASED))
+            return EXIT_FAILURE;
+    }
     for (int k = 5; k <= 7; ++k)
         if (!check_overlap(k, 1) || !check_overlap(k, 2)) return EXIT_FAILURE;
     const size_t widths[] = {1, 7, 15, 16, 17, 127, 513, 1023, 1024};
@@ -1145,6 +1169,7 @@ int main(void)
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
     printf("Apple pipeline passed %zu cases\n",
-           count * 2 + 126 + probes + fixed + sign_cases + 3 * reductions);
+           count * 2 + 126 + probes + fixed + sign_cases + 3 * reductions + 6 * narrow +
+               3 * vectors);
     return EXIT_SUCCESS;
 }

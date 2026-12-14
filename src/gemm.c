@@ -4438,6 +4438,8 @@ extern int cob_sgemm_sme_fixed(int m, int n, int k, const float *a, int lda, con
                                int ldb, float *c, int ldc, int group, float step_a, float step_b);
 extern int cob_sme_peak_below(const float *out, size_t rows, size_t width, size_t stride,
                               float bound);
+extern int cob_sme_long_column(size_t m, size_t k, const float *a, size_t lda, const float *b,
+                               float *c, size_t depth);
 extern int cob_sme_few_columns(int m, int n, int k, const float *a, int lda, const float *b,
                                float *c, int max_depth);
 
@@ -4559,8 +4561,9 @@ const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const f
 #if defined(COB_USE_HK15)
     return "hk15_dispatch";
 #endif
-    if (cob_sme_check_depth(n, k)) {
-        if (k < COB_SME_COLUMN_SCAN && cob_sme_column_dots(m, n, k, n, n)) return "sme_column_dots";
+    if (cob_sme_check_shape(m, n, k, n, n)) {
+        if (cob_sme_column_group(n, k, b, n, n)) return "sme_long_column";
+        if (cob_sme_narrow_depth(m, n, k, b, n, n)) return "sme_column_dots";
         const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, k, b, n, 0);
         cob_sme_fixed_format fmt;
         if (cob_sme_fixed_candidate(m, n, k, a, k, b, n, pattern, &fmt))
@@ -4779,15 +4782,15 @@ void cob_sgemm_rowmajor_base(
     int ldc)
 {
 #if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME) && defined(COB_USE_APPLE_AMX)
-    if (cob_sme_check_depth(n, k) && m >= 1 && n >= 1 && a && b && c &&
+    if (cob_sme_check_shape(m, n, k, ldb, ldc) && m >= 1 && n >= 1 && a && b && c &&
         lda >= k && ldb >= n && ldc >= n && cob_apple_sme2p1_available() &&
         !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, a, (size_t)(m-1)*lda+k) &&
         !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, b, (size_t)(k-1)*ldb+n)) {
-        /* Up to 1088 terms use at least 16 independent chains. Longer
-           dots through 2048 use 64. Both fit the unit-input error budget,
-           including the fold. Use a wide sum if packing is unavailable. */
-        if (k < COB_SME_COLUMN_SCAN && cob_sme_column_dots(m, n, k, ldb, ldc)) {
-            if (!cob_sme_few_columns(m, n, k, a, lda, b, c, 2048))
+        const int group = cob_sme_column_group(n, k, b, ldb, ldc);
+        if (group && cob_sme_long_column(m, k, a, lda, b, c, group)) return;
+        const int depth = cob_sme_narrow_depth(m, n, k, b, ldb, ldc);
+        if (depth) {
+            if (!cob_sme_few_columns(m, n, k, a, lda, b, c, depth))
                 cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);
             return;
         }

@@ -1676,8 +1676,10 @@ int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
     case COB_SME_RESIDENT:
         return cob_sme_resident_b(m, n, k, a, lda, b, ldb, c, ldc, max_depth);
     case COB_SME_NARROW:
+        /* After screening, an ordinary dot tile can use 4096 terms
+           because each chain sums one in 64. Preserve shorter limits. */
         if (cob_sme_column_dots(m, n, k, ldb, ldc) &&
-            cob_sme_few_columns(m, n, k, a, lda, b, c, max_depth))
+            cob_sme_few_columns(m, n, k, a, lda, b, c, max_depth == 2048 ? 4096 : max_depth))
             return 1;
         return cob_sme_narrow(m, n, k, a, lda, b, ldb, c, ldc, (size_t)max_depth);
     case COB_SME_DIRECT:

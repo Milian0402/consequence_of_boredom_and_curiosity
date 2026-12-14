@@ -185,9 +185,9 @@ COB_SME_INLINE void cob_sme_column_chunk(size_t rows, int chunks, size_t depth, 
     }
 }
 
-COB_SME_INLINE void cob_sme_dot_rows(int rows, size_t k, const float *a, size_t lda, const float *b,
-                                     float *c, int first, int chunks, int ahead,
-                                     int tiles) __arm_streaming __arm_inout("za")
+COB_SME_INLINE void cob_sme_accumulate_rows(int rows, size_t k, const float *a, size_t lda,
+                                            const float *b, int chunks, int ahead,
+                                            int tiles) __arm_streaming __arm_inout("za")
 {
     svzero_za();
     size_t p = 0;
@@ -209,8 +209,15 @@ COB_SME_INLINE void cob_sme_dot_rows(int rows, size_t k, const float *a, size_t 
         svadd_za32_f32_vg1x4(0, svread_za32_f32_vg1x4(1));
         svadd_za32_f32_vg1x4(2, svread_za32_f32_vg1x4(3));
     }
+    if (tiles == 4) svadd_za32_f32_vg1x4(0, svread_za32_f32_vg1x4(2));
+}
+
+COB_SME_INLINE void cob_sme_dot_rows(int rows, size_t k, const float *a, size_t lda, const float *b,
+                                     float *c, int first, int chunks, int ahead,
+                                     int tiles) __arm_streaming __arm_inout("za")
+{
+    cob_sme_accumulate_rows(rows, k, a, lda, b, chunks, ahead, tiles);
     if (tiles == 4) {
-        svadd_za32_f32_vg1x4(0, svread_za32_f32_vg1x4(2));
         svfloat32_t z = cob_sme_row_order(cob_sme_add4(svread_za32_f32_vg1x4(0)));
         const svbool_t all = svptrue_b32();
         if (!first) z = svadd_f32_x(all, z, svld1_f32(all, c));
@@ -225,6 +232,61 @@ COB_SME_INLINE void cob_sme_dot_rows(int rows, size_t k, const float *a, size_t 
         const int row = 16 * (t / tiles);
         if (row < rows) svst1_f32(svwhilelt_b32_s32(row, rows), c + row, z);
     }
+}
+
+/* In streaming mode FCVT widens even lanes. Move the odd lanes
+   into those positions before converting the other eight results. */
+COB_SME_INLINE svfloat64_t cob_sme_widen(svfloat32_t x, int odd) __arm_streaming
+{
+    return svcvt_f64_f32_x(svptrue_b64(), odd ? svtrn2_f32(x, x) : x);
+}
+
+COB_SME_INLINE svfloat64_t cob_sme_fold_wide(svfloat32x4_t group, int odd) __arm_streaming
+{
+    const svbool_t all = svptrue_b64();
+    const svfloat64_t lo = svadd_f64_x(all, cob_sme_widen(svget4_f32(group, 0), odd),
+                                       cob_sme_widen(svget4_f32(group, 1), odd));
+    const svfloat64_t hi = svadd_f64_x(all, cob_sme_widen(svget4_f32(group, 2), odd),
+                                       cob_sme_widen(svget4_f32(group, 3), odd));
+    return svadd_f64_x(all, lo, hi);
+}
+
+/* Keep four partial sums per row after the ZA folds. Widen them
+   before adding them together, carry both halves in registers across
+   slabs, and round once when writing the finished column. */
+COB_SME_INLINE void cob_sme_long_rows(size_t rows, size_t k, const float *a, size_t lda,
+                                      const float *b, float *c, size_t depth, int chunks,
+                                      int ahead) __arm_streaming __arm_inout("za")
+{
+    const svbool_t all = svptrue_b64();
+    svfloat64_t even = svdup_f64(0.), odd = even;
+    for (size_t p = 0; p < k; p += depth) {
+        cob_sme_accumulate_rows((int)rows, min_size(k - p, depth), a + p, lda, b + p, chunks, ahead,
+                                4);
+        const svfloat32x4_t group = svread_za32_f32_vg1x4(0);
+        even = svadd_f64_x(all, even, cob_sme_fold_wide(group, 0));
+        odd = svadd_f64_x(all, odd, cob_sme_fold_wide(group, 1));
+    }
+    const svfloat32_t out = svtrn1_f32(svcvt_f32_f64_x(all, even), svcvt_f32_f64_x(all, odd));
+    svst1_f32(svwhilelt_b32_u64(0, rows), c, cob_sme_row_order(out));
+}
+
+__attribute__((visibility("hidden"))) __arm_new(
+    "za") __arm_locally_streaming int cob_sme_long_column(size_t m, size_t k, const float *a,
+                                                          size_t lda, const float *b, float *c,
+                                                          size_t depth)
+{
+    if (svcntsw() != 16) return 0;
+    size_t i = 0;
+    if (m * k >= 3 * 1024 * 1024) {
+        for (; i + 16 <= m; i += 16)
+            cob_sme_long_rows(16, k, a + i * lda, lda, b, c + i, depth, 1, 128);
+    } else {
+        for (; i + 16 <= m; i += 16)
+            cob_sme_long_rows(16, k, a + i * lda, lda, b, c + i, depth, 2, 0);
+    }
+    if (i < m) cob_sme_long_rows(m - i, k, a + i * lda, lda, b, c + i, depth, 2, 0);
+    return 1;
 }
 
 /* One set of 16 lanes per output. Each of four ZA tiles holds
@@ -518,10 +580,7 @@ __attribute__((visibility("hidden"))) int cob_sme_few_columns(int m, int n, int 
                                                               int lda, const float *b, float *c,
                                                               int max_depth)
 {
-    /* The ordinary case can use 4096 terms because each chain sums
-       only one term in 64. Keep the smaller depths selected by the input check. */
-    const int limit = max_depth == 2048 ? 4096 : max_depth;
-    const int kc = k < limit ? k : limit;
+    const int kc = k < max_depth ? k : max_depth;
     const size_t count = (size_t)((kc + 15) & ~15) * n;
     _Alignas(64) float local[2048];
     float *pack = count <= 2048 ? local : aligned_alloc(64, count * sizeof(float));

@@ -127,8 +127,9 @@ static int product(int m, int n, int k, enum input kind, int fail)
            one unsampled entry must instead reach the wide fallback. */
         if (!fail && (kind == FIXED ? attempts != 1 : attempts < 2)) return 0;
     }
+    const int slab = k > 2048 ? 1024 : k;
     if (kind == DOTS &&
-        (attempts != 1 || first_request != (size_t)n * ((k + 15) & ~15) * sizeof(float))) {
+        (attempts != 1 || first_request != (size_t)n * ((slab + 15) & ~15) * sizeof(float))) {
         fprintf(stderr, "Expected a single packing allocation, saw %d, first %zu bytes\n", attempts,
                 first_request);
         return 0;
@@ -307,6 +308,7 @@ int main(void)
     /* If the deinterleave buffer fails, keep the short-dot accuracy
        bound with a stack-only wide sum. These dots are exact. */
     for (int n = 2; n <= 4; ++n) ok &= product(37, n, 1279, DOTS, REJECT_ALL);
+    for (int n = 3; n <= 4; ++n) ok &= product(7, n, 3071, DOTS, REJECT_ALL);
     /* The checked integer product must reject before updating C.
        Exercise the wide fallback with and without its workspace. */
     int integer = 0;
