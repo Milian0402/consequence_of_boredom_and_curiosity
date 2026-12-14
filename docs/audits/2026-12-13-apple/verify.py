@@ -139,6 +139,80 @@ def rounding(file, labels):
     return seen
 
 
+def fixtures(name, count, labels):
+    """Check complete groups in generation order. Some controls repeat."""
+    failures = dict.fromkeys(labels, 0)
+    peak = dict.fromkeys(labels, 0.)
+    size = 0
+    for i, row in enumerate(read(f"checks/{name}.csv.gz")):
+        size += 1
+        method = row["name"]
+        check(method == labels[i % len(labels)], "method order")
+        tag = tuple(row.get(k) for k in ("suite", "inputs", "test", "gram", "m", "n", "k"))
+        if i % len(labels) == 0:
+            previous = tag
+        check(tag == previous, "different fixtures")
+        m, n, k = (int(row[t]) for t in ("m", "n", "k"))
+        check(min(m, n, k) > 0, "dimensions")
+        error = float(row["max_error"])
+        check(0 <= error < math.inf, name)
+        passed = error <= .002
+        if name == "dense":
+            check(int(row["cells"]) == m * n and 0 <= float(row["rms"]) <= error, name)
+            check(0 <= int(row["failed"]) <= m * n, name)
+            check((int(row["failed"]) == 0) == passed, name)
+        else:
+            check(int(row["passed"]) == passed, name)
+            ref = float(row["target"])
+            if name == "patterns":
+                lo, hi, inactive = (float(row[t]) for t in ("minimum", "maximum", "inactive"))
+                check(lo <= hi and 0 <= inactive < math.inf, name)
+                same(max(abs(lo - ref), abs(hi - ref), inactive), error, name)
+            else:
+                check(0 <= int(row["row"]) < m and 0 <= int(row["col"]) < n, name)
+                diff = abs(float(row["actual"]) - ref)
+                if name == "cancellation":
+                    same(diff, error, name)
+                else:
+                    # For the four-dot product the reported element may be
+                    # more accurate than another entry in the same output.
+                    check(diff <= error, name)
+        failures[method] += int(not passed)
+        peak[method] = max(error, peak[method])
+    check(size == len(labels) * count and failures["cob"] == 0, name)
+    print(f"{name} {count} products per method, max for COB {peak['cob']:.10g}, "
+          f"failures {failures}")
+    return count
+
+
+def followup(initial):
+    accuracy("stress-next")
+    accuracy("depths-next")
+    later = rounding("rounding-next", ["v250"])
+    check(later.keys() == initial.keys() and all(v["v250"] <= .002 for v in later.values()),
+          "rounding regression")
+    count = len(later)
+    count += fixtures("patterns", 70646, ("base", "initial", "corrected", "cob"))
+    for name, n in (("outliers", 57122), ("dense", 980), ("correlated", 18216),
+                    ("cancellation", 179068)):
+        count += fixtures(name, n, ("before", "cob"))
+    print(count, "follow-up accuracy fixtures passed")
+    lines = (ROOT / "checks/fault-next.txt").read_text().splitlines()
+    check(len(lines) == 29 and all(", 0 wrong" in line for line in lines), "allocation")
+    for test in ("throughput", "lanes"):
+        rates = defaultdict(list)
+        for row in read(f"checks/{test}.csv"):
+            mode = (row.get("panels", row.get("load")), row.get("form", ""))
+            wall, process, caller = (float(row[k]) for k in ("wall_us", "cpu_us", "caller_us"))
+            check(wall > 0 and .98 < process / caller < 1.02, test)
+            rate = float(row["GF_s"])
+            check(0 < rate < math.inf, test)
+            rates[mode].append(rate)
+        check(len(rates) == (2 if test == "throughput" else 6), test)
+        check(all(len(v) == 12 for v in rates.values()), test)
+        print(test, "median GF/s", {k: round(median(v), 2) for k, v in rates.items()})
+
+
 def accuracy(file):
     rows = list(read(f"checks/{file}.csv"))
     for name in ("base", "cob"):
@@ -147,7 +221,7 @@ def accuracy(file):
         cells = sum(int(r["cells"]) for r in group)
         cases = sum(int(r["failed"]) > 0 for r in group)
         peak = max(float(r["max_error"]) for r in group)
-        check(len(group) == (95 if file == "stress" else 6), file)
+        check(len(group) == (95 if file.startswith("stress") else 6), file)
         if name == "cob":
             check(errors == 0 and peak <= .002, file)
         print(f"{file} {name}  {cases}/{len(group)} cases failed, "
@@ -165,3 +239,4 @@ if __name__ == "__main__":
     fix = rounding("rounding-fix", ["guard49"])
     check(fix.keys() == initial.keys() and all(v["guard49"] <= .002 for v in fix.values()),
           "rounding correction")
+    followup(initial)

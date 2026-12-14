@@ -159,6 +159,29 @@ For example, set every row of A to 1,280 ones followed by 1,280 zeros and every 
 
 This revision, labelled `guard49`, passed [all 775 cases](checks/rounding-fix.csv), with a maximum absolute error of 0.001458 or less. It passed [all five allocation controls](checks/fault-fix.txt), including one that rejects the third request after a partial result has been stored. These checks cover known counterexamples. Sampling can still miss a problematic part of a matrix. The timings above remain those of the initial build.
 
+## Additional accuracy checks on the follow-up build
+
+Build `6617064` passed **326,807** checks in the six suites below. The largest observed absolute error was 0.00198871. These are counts of test products. Several suites repeat controls, and a single failing product can have many bad entries. Each earlier column uses the revision relevant to that test.
+
+| Suite | Products | Earlier revision | Earlier failures | Follow-up failures | Largest follow-up error |
+|---|---:|---|---:|---:|---:|
+| [Rounding](checks/rounding-next.csv) | 775 | `8dd7d09` | 24 | 0 | 0.000975 |
+| [Pulses, isolated values and short reductions](checks/patterns.csv.gz) | 70,646 | `eb6be26` | 1,340 | 0 | 0.001989 |
+| [One unusual row and column](checks/outliers.csv.gz) | 57,122 | `6721a7c` | 21,529 | 0 | 0.001954 |
+| [Dense shifted and correlated inputs](checks/dense.csv.gz) | 980 | `6721a7c` | 1 | 0 | 0.001954 |
+| [Paired vectors](checks/correlated.csv.gz) | 18,216 | `6721a7c` | 4,223 | 0 | 0.001951 |
+| [Cancellation](checks/cancellation.csv.gz) | 179,068 | `4f331ea` | 2,376 | 0 | 0.001953 |
+
+The first five suites compare all output values. The cancellation suite compares deliberately difficult dot products, their reflections and the two corresponding diagonal values in symmetric products. It scans the remaining entries for nonfinite values. These tests helped choose the input checks. Their coverage is empirical. An unseen pattern can still evade sampling, and rounding to FP32 alone can exceed 0.002 for large enough answers.
+
+The separate [95 stress products](checks/stress-next.csv) passed on all 267,950,253 output cells. The largest absolute error was below 0.001193. [Six cases with K = 500,000](checks/depths-next.csv) also passed. All [29 allocation controls](checks/fault-next.txt) and [10,420 compact guard products](checks/bounds-next.txt) passed. The [build checks](checks/tests-next.txt) include 909 Apple pipeline cases, the portable build, sanitizers, Release and Debug. The default Make build and the pinned comparison had identical object files for both the dispatcher and the SME kernels. The [standalone library](checks/dependencies-next.txt) links only to libSystem.
+
+The [fixture instructions](../../../tools/apple-pairs/README.md#rounding-and-allocation-failures) describe how to regenerate the inputs. The follow-up rounding table uses the label `v250` for `6617064`. The table of pulses also includes the starting revision (27,193 failures) and the first measured build (3,310). The [replay](verify.py) checks each stored result and pass flag against the 0.002 limit, and recomputes errors from the recorded values where available.
+
+### Reference rates for the chip
+
+The [register-only loop](checks/throughput.csv) issued FP32 outer products at a median **2.167 trillion operations/s**. Loading two hot, already packed panels gave 2.110 trillion. The [vector multiply-add loops](checks/lanes.csv) exercised individual instructions and their load costs. Each median uses twelve measurements. These rates provide context for the classical kernel. They exclude the work of accepting and returning ordinary matrices. A Strassen product can exceed the first rate when throughput is expressed as the conventional 2MNK divided by time because it does fewer multiplies.
+
 ## Offline replay
 
 From the repository root, run the following with Python 3.9 or later.

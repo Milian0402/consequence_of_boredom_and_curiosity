@@ -1,6 +1,6 @@
 # Optimization Attempt Timeline
 
-Updated December 13, 2026.
+Updated December 14, 2026.
 
 This tracks the matrix-multiplication speed work so far. The narrow comparison
 scope is single-threaded FP32 row-major GEMM for `C = A * B` with `alpha = 1`
@@ -21,6 +21,15 @@ use the git history for this file; the current recent sequence is anchored by:
 - `7fae628` Increase B-pack prefetch distance.
 
 ## Timeline
+
+### December 14, 2026 · Following up on the remaining gaps
+
+- `eb6be26` covered cancellation within a sample and kept wider sums when allocation failed. The [first additional rounding check](audits/2026-12-13-apple/README.md#rounding-correction) went from 24 failing products to zero.
+- `6721a7c` handled groups of one to four columns and small row counts directly in streaming mode. It also split the last few rows off a wide panel. Many more [narrow cases](../tools/apple-pairs/patterns.py) exposed errors at the ends of reductions.
+- `470f3b1` balanced sums across the accumulator tiles and tightened the cutoffs using [bounds for each reduction order](../tools/apple-pairs/chains.py). Long reductions gained checks for unusual pairs and a way to repair individual dots or a block of C. On medium rectangles, the first two tiles started packing both operands for later tiles.
+- `4f331ea` made it cheaper to reject ordinary inputs and added a [fixed-point path](../src/cob_sme_fixed.inc) with full bit checks. Approximate conversion and inferring a grid from samples alone would change the product.
+- `a30ebeb` spread packing over four row tiles, verified Gram products and added a second test for strongly aligned and sign-reversed vectors. On [179,068 cancellation probes](../tools/apple-pairs/cancellation.py), failures fell from 2,376 to zero. A check on completed partial sums alone missed cases where the signs changed within a group of 512 terms.
+- `6617064` avoided unnecessary repeat checks on columns with distinct magnitudes. Its [six additional accuracy suites](audits/2026-12-13-apple/README.md#additional-accuracy-checks-on-the-follow-up-build) cover 326,807 products. The original measurements remain tied to the earlier commit.
 
 ### December 13, 2026 · Single-thread Apple kernels
 
