@@ -38,7 +38,7 @@ python3 tools/apple-pairs/first.py score build/first-results
 
 A separate [accuracy check](rounding.py) repeats a row and a column over a full product. All outputs have a common reference. Each reference multiplication is exact in binary64 and Python's `math.fsum` sums the terms. The minimum and maximum cover every output element. It tests short sums close to a rounding boundary, inputs with little overlap in their nonzero terms, and alternating bands of different signs and magnitudes. NumPy supplies storage and repeatable FP32 inputs.
 
-[The allocation check](fault.c) injects failures at specific workspace requests. It includes a multiply that has already written a partial result and three compact products whose column packing buffer is unavailable. The public function must recompute the full output, preserve stride padding and meet the same absolute-error limit. The fault test builds from source and needs an Apple processor with SME2.1.
+[The allocation check](fault.c) injects failures at specific workspace requests. It includes a multiply that has already written a partial result and three compact products whose column packing buffer is unavailable. A patch of strongly correlated entries across four adjacent tiles also exercises late failures while repairing an otherwise ordinary result. The public function must recompute the full output, preserve stride padding and meet the same absolute-error limit. The fault test builds from source and needs an Apple processor with SME2.1.
 
 ```sh
 python3 tools/apple-pairs/rounding.py build/followup --earlier build/initial > build/rounding.csv
@@ -54,6 +54,30 @@ make -C build/corrected COB_STRASSEN_SME=ON all
 cc -dynamiclib build/corrected/build/gemm.o build/corrected/build/strassen_sme_leaf.o -o build/corrected.dylib
 python3 tools/apple-pairs/patterns.py build/followup --earlier build/initial \
     --corrected build/corrected.dylib > build/patterns.csv
+```
+
+[Outlier cases](outliers.py) replace a single row and column in a signed or ramp product. The replacements include alternating zeros, short periods and long runs surrounded by ordinary values. Each element is checked against one of four independently summed dot products. The comparison build predates the extra check at the ends of each row and column. The separate [rounding bound](chains.py) uses rational arithmetic to add half-ulp bounds over each short one-column tile and over linear chains with or without a smaller initial segment. It assumes round-to-nearest, input magnitudes at most one, a fused multiply-add for each term and the exact operation order in the kernel.
+
+```sh
+mkdir -p build/before
+git archive 6721a7c | tar -x -C build/before
+make -C build/before COB_STRASSEN_SME=ON all
+cc -dynamiclib build/before/build/gemm.o build/before/build/strassen_sme_leaf.o -o build/before.dylib
+python3 tools/apple-pairs/outliers.py build/followup --before build/before.dylib > build/outliers.csv
+python3 tools/apple-pairs/chains.py
+```
+
+[Paired vectors](correlated.py) share signs, short periods or quantized magnitudes. They check both orientations of a hard dot between otherwise ordinary rows and columns. The reference sums products with `math.fsum`.
+
+[Long dense reductions](dense.py) include independently shifted, paired,
+correlated and one-sided positive inputs. The 440 varied products are
+followed by 540 products with three independent seeds near dispatch
+boundaries. Each entry is compared against a single-threaded FP64 reference.
+Use the same comparison library as in the outlier tests.
+
+```sh
+python3 tools/apple-pairs/correlated.py build/followup --before build/before.dylib > build/correlated.csv
+python3 tools/apple-pairs/dense.py build/followup --before build/before.dylib > build/dense.csv
 ```
 
 [Compact guard pages](bounds.c) check for reads and writes past an array boundary. Each case is placed once at the beginning and once at the end of writable memory. All operands have compact row strides. The caller runs on a 64 KiB stack.

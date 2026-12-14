@@ -4358,114 +4358,11 @@ extern int cob_sgemm_sme_classical(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc, int max_depth);
 
 extern int cob_sgemm_sme_wide(int m, int n, int k, const float* a, int lda,
-    const float* b, int ldb, float* c, int ldc);
+    const float* b, int ldb, float* c, int ldc, int slab);
 
-/* Repeated terms close to one can exceed the absolute error target
-   even before 512 additions. The one-column kernel already splits
-   shorter products into 64 chains of at most 24 terms per slab. */
-static int cob_sme_check_depth(int n, int k)
-{
-    return k >= (n == 1 ? COB_SME_COLUMN_SCAN : 320);
-}
+extern int cob_sme_half_prefix(const float *b, size_t count);
 
-static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const float *a, int lda,
-    const float *b, int ldb)
-{
-    if (k < 512)
-        return cob_sample_dots(m, n, k, a, lda, b, ldb, 2, 16, 1);
-    if (k < 1536)
-        return cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 16, 1);
-    /* Retain the depth coverage on small outputs but sample fewer
-       row/column pairs to bound setup relative to the product. Use all
-       sixteen columns for the long vector kernels that inspect blocks. */
-    const int wide_vector = m <= 4 && n >= 128 && k >= 4096;
-    if (!wide_vector && (m < 16 || n < 64 || (size_t)m*n <= 65536))
-        return cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 64, 1);
-    return cob_sample_dots(m, n, k, a, lda, b, ldb, 16, 64, 1);
-}
-
-/* The input check has already ruled out the ordinary path. If workspace
-   is unavailable, finish the multiply with a bounded stack buffer. Use
-   full-width sums even when a partial product was written before failure. */
-static int cob_sme_without_workspace(int m, int n, int k, const float* a, int lda,
-    const float* b, int ldb, float* c, int ldc)
-{
-    for (size_t i = 0; i < (size_t)m; ++i) {
-        for (size_t j = 0; j < (size_t)n; j += 64) {
-            double sum[64] = {0};
-            const int width = cob_min_i32(64, n - (int)j);
-            for (size_t t = 0; t < (size_t)k; ++t) {
-                const double x = a[i*lda+t];
-                const float* row = b+t*ldb+j;
-                for (int col = 0; col < width; ++col) sum[col] += x*row[col];
-            }
-            for (int col = 0; col < width; ++col) c[i*ldc+j+col] = (float)sum[col];
-        }
-    }
-    return 1;
-}
-
-/* Large, similarly directed rows and columns amplify absolute rounding
-   error, especially in Strassen's sums. Keep the classical reduction for
-   those inputs. For long reductions bound the number of FP32 additions
-   between FP64 updates and cap the partial-sum array at 4 MiB. */
-static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda,
-    const float *b, int ldb, float *c, int ldc)
-{
-    const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, lda, b, ldb);
-    if (pattern == COB_DOTS_MIXED) return 0;
-    const int widen = pattern == COB_DOTS_PARALLEL || pattern == COB_DOTS_SPARSE;
-    if (widen) {
-        int f64 = 0;
-        size_t size = sizeof(f64);
-        if (!sysctlbyname("hw.optional.arm.FEAT_SME_F64F64", &f64, &size, NULL, 0) && f64 &&
-            cob_sgemm_sme_wide(m, n, k, a, lda, b, ldb, c, ldc)) return 1;
-    } else if (k <= 8192 && m > 16 && n > 1) {
-        if (k <= 512) return 0;
-        return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc, 512) ||
-            cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);
-    }
-
-    const int mc = cob_min_i32(m, 512), nc = cob_min_i32(n, 1024);
-    /* The one-column kernel already spreads its additions across 64 lanes. */
-    const int kc = widen ? 8 :
-        (n == 1 ? 1024 : (k >= 16384 ? 128 : 512));
-    double *sum = cob_aligned_alloc(128, (size_t)mc * nc * sizeof(*sum));
-    if (!sum) return cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);
-    for (size_t i = 0; i < (size_t)m; i += mc) {
-        const int rows = cob_min_i32(mc, m - (int)i);
-        for (size_t j = 0; j < (size_t)n; j += nc) {
-            const int cols = cob_min_i32(nc, n - (int)j);
-            float *out = c + i*ldc + j;
-            memset(sum, 0, (size_t)rows * cols * sizeof(*sum));
-            for (size_t p = 0; p < (size_t)k; p += kc) {
-                const int depth = cob_min_i32(kc, k - (int)p);
-                const float *left = a + i*lda + p, *right = b + p*ldb + j;
-                int done = 0;
-#if defined(COB_USE_SKINNY_GEMM) && defined(COB_USE_SME_FEW_ROWS)
-                if (cols == 1)
-                    done = cob_sgemm_sme_one_column(rows, depth, left, lda, right, ldb, out, ldc);
-                else if (rows <= COB_SKINNY_GEMM_MAX_ROWS)
-                    done = cob_sgemm_sme_few_rows(rows, cols, depth, left, lda, right, ldb, out, ldc);
-#endif
-                if (!done && !cob_sgemm_sme_classical(rows, cols, depth, left, lda,
-                                                       right, ldb, out, ldc, 1024)) {
-                    free(sum);
-                    return cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);
-                }
-                for (int r = 0; r < rows; ++r)
-                    for (int x = 0; x < cols; ++x)
-                        sum[r*cols+x] += out[(size_t)r*ldc+x];
-            }
-            for (int r = 0; r < rows; ++r)
-                for (int x = 0; x < cols; ++x)
-                    out[(size_t)r*ldc+x] = (float)sum[r*cols+x];
-        }
-    }
-    free(sum);
-    return 1;
-}
-
+#include "cob_sme_accuracy.inc"
 #include "cob_neon_tiny.inc"
 
 static int cob_sme_compact_candidate(int m, int n, int k)
@@ -4623,10 +4520,9 @@ const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const f
 }
 #endif
 
-#ifdef COB_USE_HK15
-static
-#endif
-void cob_sgemm_rowmajor_base(
+/* Shared unguarded dispatch. The public entry point checks susceptible
+   Apple products once, including all of their output tiles. */
+static void cob_sgemm_ordinary(
     int m,
     int n,
     int k,
@@ -4647,11 +4543,6 @@ void cob_sgemm_rowmajor_base(
     if (cob_n2_try_sgemm(m, n, k, a, lda, b, ldb, c, ldc)) return;
 #endif
 #if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME) && defined(COB_USE_APPLE_AMX)
-    if (cob_sme_check_depth(n, k) && m >= 1 && n >= 1 && a && b && c &&
-        lda >= k && ldb >= n && ldc >= n && cob_apple_sme2p1_available() &&
-        !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, a, (size_t)(m-1)*lda+k) &&
-        !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, b, (size_t)(k-1)*ldb+n) &&
-        cob_sme_coherent_product(m, n, k, a, lda, b, ldb, c, ldc)) return;
 #if defined(COB_ENABLE_APPLE_MEDIUM_WIDE) && COB_ENABLE_APPLE_MEDIUM_WIDE
     if (m >= 24 && m <= 55 && n >= 1024 && n <= 4096 && k >= 96 && k <= 384 &&
         a && b && c && lda >= k && ldb >= n && ldc >= n && cob_apple_sme2p1_available() &&
@@ -4778,6 +4669,37 @@ void cob_sgemm_rowmajor_base(
 #endif
 
     cob_sgemm_rowmajor_fallback(m, n, k, a, lda, b, ldb, c, ldc);
+}
+
+#ifdef COB_USE_HK15
+static
+#endif
+void cob_sgemm_rowmajor_base(
+    int m,
+    int n,
+    int k,
+    const float* a,
+    int lda,
+    const float* b,
+    int ldb,
+    float* c,
+    int ldc)
+{
+#if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME) && defined(COB_USE_APPLE_AMX)
+    if (cob_sme_check_depth(n, k) && m >= 1 && n >= 1 && a && b && c &&
+        lda >= k && ldb >= n && ldc >= n && cob_apple_sme2p1_available() &&
+        !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, a, (size_t)(m-1)*lda+k) &&
+        !cob_f32_ranges_overlap(c, (size_t)(m-1)*ldc+n, b, (size_t)(k-1)*ldb+n)) {
+        const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, lda, b, ldb);
+        if (cob_sme_coherent_product(m, n, k, a, lda, b, ldb, c, ldc, pattern)) return;
+        if (k >= COB_SME_RESULT_DEPTH) {
+            cob_sgemm_ordinary(m, n, k, a, lda, b, ldb, c, ldc);
+            cob_sme_check_large(m, n, k, a, lda, b, ldb, c, ldc);
+            return;
+        }
+    }
+#endif
+    cob_sgemm_ordinary(m, n, k, a, lda, b, ldb, c, ldc);
 }
 
 #ifdef COB_USE_HK15

@@ -142,6 +142,48 @@ def column():
             yield "separate", m, 1, a, b
 
 
+def short_dots():
+    # One or two ZA tiles per group. Include nearly half-ulp increments
+    # at several binades as the sum in each partial grows.
+    rng = np.random.Generator(np.random.PCG64(23117385))
+    for k in (64, 127, 192, 481, 511, 512, 513, 543, 544, 769, 992, 1024, 1055, 1056,
+              1087, 1088, 1089, 1152, 1216, 1344, 1472, 1504, 1535, 1536, 1537):
+        t = np.arange(k, dtype=np.int64)
+        one = np.ones(k, dtype=np.float32)
+        for m in (32, 63, 64, 96, 128, 137):
+            for i in range(16):
+                u, v = rng.uniform(.87, 1., size=2).astype(np.float32)
+                yield f"constant_{i}", m, 1, one * u, one * v
+            for bit in (15, 17, 18, 19, 20, 21, 22, 23):
+                near = one - np.float32(2**-bit)
+                yield f"near_{bit}", m, 1, one, near
+                yield f"pulses_{bit}", m, 1, one, np.where(t % 13, near, 1 - near)
+            for period in (16, 32, 64, 128):
+                sign = np.where(t // period % 2, -1, 1).astype(np.float32)
+                x, y = rng.random((2, k), dtype=np.float32)
+                yield f"bands_{period}", m, 1, sign * (.95 + .05 * x), .95 + .05 * y
+                yield f"paired_{period}", m, 1, sign * x, sign * y
+
+
+def halfway():
+    # Place each term halfway between two rounded partial sums.
+    # On a single chain the first failure without a check is at 302.
+    for k in (300, 301, 302, 303, 319, 320, 511, 512, 513):
+        one = np.ones(k, dtype=np.float32)
+        y = np.array([1. - 2.**(t.bit_length() - 25) for t in range(k)], dtype=np.float32)
+        for m, n in ((1, 64), (15, 5), (16, 64), (17, 65), (32, 64), (128, 256)):
+            yield "linear", m, n, one, y
+            yield "linear_swap", m, n, -y, one
+    for k in (1088, 1089, 1536, 1537, 2047, 2048, 2049, 2560, 2816, 3072, 4095, 4096):
+        one = np.ones(k, dtype=np.float32)
+        for m in (1, 5, 16, 23, 31, 32, 64, 79):
+            for chains in (16, 32, 64):
+                for block in (1024, 1536, k):
+                    y = np.array([1. - 2.**((t % block // chains).bit_length() - 25)
+                                  for t in range(k)], dtype=np.float32)
+                    yield f"lane_{chains}_{block}", m, 1, one, y
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
@@ -158,7 +200,7 @@ def main():
     out.writerow("suite inputs m n k name target minimum maximum inactive max_error passed".split())
     failures = dict.fromkeys(methods, 0)
     count = 0
-    for generator in (narrow, bursts, signs, column, sparse, partial, boundaries):
+    for generator in (narrow, bursts, signs, column, sparse, partial, boundaries, short_dots, halfway):
         for inputs in generator():
             count += 1
             if len(inputs) == 5:

@@ -85,23 +85,123 @@ __arm_locally_streaming __arm_new("za")
     return 1;
 }
 
-int cob_sgemm_sme_wide(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
-                       float *c, int ldc)
+/* For biased inputs, compute up to eight short FP32 products at a
+   time. Each product starts in an empty ZA, then adds the previous
+   subtotal for the same tile. Combine these groups in binary64. */
+COB_SME_INLINE void cob_partial_save(float *scratch) __arm_streaming __arm_in("za")
 {
+    const svcount_t all = svptrue_c32();
+#pragma clang loop unroll_count(4)
+    for (uint32_t t = 0; t < 16; ++t) svst1_f32_x4(all, scratch + t * 64, svread_za32_f32_vg1x4(t));
+}
+
+COB_SME_INLINE void cob_partial_restore(const float *scratch) __arm_streaming __arm_inout("za")
+{
+    const svcount_t all = svptrue_c32();
+#pragma clang loop unroll_count(4)
+    for (uint32_t t = 0; t < 16; ++t) svadd_za32_f32_vg1x4(t, svld1_f32_x4(all, scratch + t * 64));
+}
+
+/* The double buffer is padded to complete 16 x 64 tiles. Duplicate
+   the source lanes because conversion reads every other FP32 lane. */
+COB_SME_INLINE void cob_partial_widen(double *sum, size_t stride,
+                                      bool first) __arm_streaming __arm_in("za")
+{
+    const svbool_t d = svptrue_b64(), s = svptrue_b32();
+    const svcount_t both = svptrue_c64();
+#pragma clang loop unroll_count(2)
+    for (uint32_t r = 0; r < 16; ++r) {
+#define COB_WIDEN(t)                                                                               \
+    do {                                                                                           \
+        double *dst = sum + (size_t)r * stride + (t) * 16;                                         \
+        svfloat32_t x = svread_hor_za32_f32_m(svdup_f32(0.f), s, t, r);                            \
+        svfloat64_t x0 = svcvt_f64_f32_x(d, svzip1_f32(x, x));                                     \
+        svfloat64_t x1 = svcvt_f64_f32_x(d, svzip2_f32(x, x));                                     \
+        if (!first) {                                                                              \
+            svfloat64x2_t y = svld1_f64_x2(both, dst);                                             \
+            x0 = svadd_f64_x(d, x0, svget2_f64(y, 0));                                             \
+            x1 = svadd_f64_x(d, x1, svget2_f64(y, 1));                                             \
+        }                                                                                          \
+        svst1_f64_x2(both, dst, svcreate2_f64(x0, x1));                                            \
+    } while (0)
+        COB_WIDEN(0);
+        COB_WIDEN(1);
+        COB_WIDEN(2);
+        COB_WIDEN(3);
+#undef COB_WIDEN
+    }
+}
+
+__arm_locally_streaming __arm_new("za") static int cob_sme_partial_dot(size_t m, size_t n, size_t k,
+                                                                       const float *a, size_t lda,
+                                                                       const float *b, size_t ldb,
+                                                                       double *sum, size_t stride,
+                                                                       float *ap, size_t slab)
+{
+    if (svcntsw() != 16) return 0;
+    _Alignas(128) float scratch[16 * 64];
+    const size_t kc = slab * 8;
+    float *bp = ap + 32 * kc;
+    for (size_t t = 0; t < k; t += kc) {
+        const size_t depth = min_size(kc, k - t);
+        cob_sme_pack_columns(b + t * ldb, ldb, depth, n, bp, 64 * kc);
+        for (size_t i = 0; i < m; i += 16) {
+            float *left = ap + (i % 32) * kc;
+            float *next = ap + (16 - i % 32) * kc;
+            /* The first two output tiles transpose the next full
+               16 rows of A. A narrow final stripe packs A here. */
+            if (m - i < 16)
+                cob_sme_pack_short_a((int)(m - i), (int)depth, a + i * lda + t, (int)lda, left);
+            else if (!i || n < 128)
+                for (size_t p = 0; p < depth; p += 16)
+                    cob_sme_transpose(left + p * 16, a + i * lda + t + p, lda,
+                                      svwhilelt_b32_u64(p, depth));
+            for (size_t j = 0; j < n; j += 64) {
+                for (size_t p = 0; p < depth; p += slab) {
+                    const size_t chunk = min_size(slab, depth - p);
+                    const float *right = bp + j * kc + p * 64;
+                    svzero_za();
+                    if (n >= 128 && m - i >= 32 && j < 128)
+                        cob_sme_advance_a(left + p * 16, right, chunk, a + (i + 16) * lda + t + p,
+                                          lda, next + p * 16, j != 0);
+                    else
+                        micro_kernel_1x4(left + p * 16, right, chunk);
+                    if (p) cob_partial_restore(scratch);
+                    if (p + chunk < depth)
+                        cob_partial_save(scratch);
+                    else
+                        cob_partial_widen(sum + i * stride + j, stride, !t);
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+/* A nonzero slab selects short FP32 products followed by FP64
+   accumulation. A zero slab requests FP64 throughout. */
+int cob_sgemm_sme_wide(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
+                       float *c, int ldc, int slab)
+{
+    const size_t tile = slab ? 64 : 32;
     const size_t mc = min_size(512, ((size_t)m + 15) / 16 * 16);
-    const size_t nc = min_size(512, ((size_t)n + 31) / 32 * 32);
-    /* One allocation holds C, the converted B block, then A in both
-       precisions. Keep the 96 KiB transpose area off the worker stack. */
-    const size_t cells = (mc + 512) * nc;
-    const size_t extra = 16 * 512 * (sizeof(double) + sizeof(float));
-    double *sum = aligned_alloc(128, cells * sizeof(*sum) + extra);
+    const size_t nc = min_size(512, ((size_t)n + tile - 1) / tile * tile);
+    /* One allocation holds the accumulated tile, then both panels. */
+    const size_t extra = slab ? (32 + nc) * 8 * slab * sizeof(float)
+                              : (16 + nc) * 512 * sizeof(double) + 16 * 512 * sizeof(float);
+    double *sum = aligned_alloc(128, mc * nc * sizeof(*sum) + extra);
     if (!sum) return 0;
+    double *packed = sum + mc * nc;
     for (size_t i = 0; i < (size_t)m; i += mc) {
         const size_t rows = min_size(mc, m - i);
+        const float *left = a + i * lda;
         for (size_t j = 0; j < (size_t)n; j += nc) {
-            const size_t cols = min_size(nc, n - j);
-            if (!cob_sme_wide_dot((int)rows, (int)cols, k, a + i * lda, lda, b + j, ldb, sum, nc,
-                                  sum + mc * nc)) {
+            const size_t cols = min_size(nc, (size_t)n - j);
+            int ok = slab ? cob_sme_partial_dot(rows, cols, k, left, lda, b + j, ldb, sum, nc,
+                                                (float *)packed, slab)
+                          : cob_sme_wide_dot((int)rows, (int)cols, k, left, lda, b + j, ldb, sum,
+                                             nc, packed);
+            if (!ok) {
                 free(sum);
                 return 0;
             }
@@ -111,4 +211,31 @@ int cob_sgemm_sme_wide(int m, int n, int k, const float *a, int lda, const float
     }
     free(sum);
     return 1;
+}
+
+/* Check a compact prefix of B in streaming mode. Two four-vector
+   extrema cover all columns, even when the last load is partial. */
+__attribute__((visibility("hidden"))) __arm_locally_streaming int
+cob_sme_half_prefix(const float *b, size_t count)
+{
+    if (svcntsw() != 16) return 0;
+    const svbool_t lanes = svptrue_b32();
+    const svfloat32_t z = svdup_f32(0.f);
+    svfloat32x4_t hi = svcreate4_f32(z, z, z, z), lo = hi;
+    size_t i = 0;
+    for (; i + 64 <= count; i += 64) {
+        const svfloat32x4_t v = svld1_f32_x4(svptrue_c32(), b + i);
+        hi = svmaxnm_f32_x4(hi, v);
+        lo = svminnm_f32_x4(lo, v);
+    }
+    if (i < count) {
+        const svfloat32x4_t v = svld1_f32_x4(svwhilelt_c32_u64(i, count, 4), b + i);
+        hi = svmaxnm_f32_x4(hi, v);
+        lo = svminnm_f32_x4(lo, v);
+    }
+#define COB_PEAK(q) svmaxnm_f32_x(lanes, svget4_f32(hi, q), svneg_f32_x(lanes, svget4_f32(lo, q)))
+    svfloat32_t p = svmaxnm_f32_x(lanes, COB_PEAK(0), COB_PEAK(1));
+    svfloat32_t q = svmaxnm_f32_x(lanes, COB_PEAK(2), COB_PEAK(3));
+#undef COB_PEAK
+    return svmaxnmv_f32(lanes, svmaxnm_f32_x(lanes, p, q)) <= .5f;
 }

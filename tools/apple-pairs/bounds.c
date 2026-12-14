@@ -98,8 +98,7 @@ static void *boundaries(void *unused)
     /* Exercise every short final strip and both sides of the dot
        panel and full accumulator boundaries. */
     for (int n = 33; n <= 64; ++n)
-        for (int k = 1; k <= 6; ++k)
-            check(1 + (n * 7 + k * 13) % 64, n, k);
+        for (int k = 1; k <= 6; ++k) check(1 + (n * 7 + k * 13) % 64, n, k);
     check(16, 46, 1);
     for (int k = 16; k <= 48; ++k) check(32, 32, k);
     for (int n = 2; n <= 8; ++n) {
@@ -111,6 +110,31 @@ static void *boundaries(void *unused)
         check(m, 513, 6145);
         check(m, 257, 16391);
     }
+    /* Cover all 64 possible masked loads and transitions between
+       64, 32, 16 and fewer active rows in a single call. */
+    for (int k = 1025; k <= 1089; ++k) {
+        check(127, 1, k);
+        check(95, 1, k + 448);
+    }
+    for (int m = 1; m <= 130; ++m) {
+        check(m, 1, 512 - m % 9);
+        check(m, 1, 1088 - m % 31);
+        check(m, 1, 1536 - m % 65);
+    }
+    check(3072, 1, 1024);
+    /* An odd number of panel swaps can leave the second buffer
+       active at the next depth. Also exhaust the spare tiles used
+       to prepare A when there are exactly ten full strips. */
+    check(1024, 1028, 4095);
+    check(256, 1089, 3071);
+    check(80, 640, 3072);
+    check(80, 704, 2560);
+    check(81, 655, 3072);
+    check(96, 531, 2816);
+    check(49, 589, 1998);
+    check(176, 1500, 1408);
+    check(128, 1500, 1280);
+    check(583, 1541, 4097);
     check(65, 487, 12347);
     check(113, 715, 2059);
     check(97, 323, 3072);
@@ -125,6 +149,13 @@ static void *boundaries(void *unused)
         check(m + 16, 1117, 219);
         check(m + 32, 1521, 1025);
     }
+    /* Three row tiles divide B in twelfths. Exercise both ends of a
+       full-width panel and every possible leftover depth. */
+    for (int k = 3072; k < 3084; ++k) check(33 + k % 16, 1024 + (k * 17) % 65, k);
+    check(35, 700, 2048);
+    check(35, 1500, 2560);
+    check(34, 1537, 2179);
+    check(20, 1851, 1427);
     check(37, 2323, 285);
     check(75, 387, 1301);
     check(177, 268, 2371);

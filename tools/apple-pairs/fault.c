@@ -9,13 +9,15 @@
 #include <sys/sysctl.h>
 
 static int reject_at, attempts, failures;
+enum { REJECT_ALL = -1, REJECT_FIRST_AND_FOURTH = -2 };
 static size_t first_request;
 
 static int reject(size_t size)
 {
     if (!attempts) first_request = size;
     ++attempts;
-    if (reject_at && (reject_at < 0 || reject_at == attempts)) {
+    if (reject_at == REJECT_ALL || reject_at == attempts ||
+        (reject_at == REJECT_FIRST_AND_FOURTH && (attempts == 1 || attempts == 4))) {
         ++failures;
         return 1;
     }
@@ -32,7 +34,7 @@ int test_posix_memalign(void **ptr, size_t alignment, size_t size)
     return reject(size) ? ENOMEM : posix_memalign(ptr, alignment, size);
 }
 
-enum input { SEPARATE, SPARSE, REPEATED, POSITIVE, DOTS };
+enum input { SEPARATE, SPARSE, REPEATED, POSITIVE, DOTS, BIASED, LONG_PERIOD };
 
 static int product(int m, int n, int k, enum input kind, int fail)
 {
@@ -50,10 +52,19 @@ static int product(int m, int n, int k, enum input kind, int fail)
         if (kind == SEPARATE || kind == SPARSE) {
             x = p < k / 2 ? 0x1p-15f : 1;
             y = p < k / 2;
-        } else if (kind == POSITIVE) {
+        } else if (kind == POSITIVE || kind == BIASED || kind == LONG_PERIOD) {
             /* The inputs are biased but have many distinct levels. */
-            x = (p % 2 ? .25f : .875f) + (p % 149) / 8192.f;
-            y = (p % 2 ? 1 : .125f) - (p % 151) / 8192.f;
+            /* The longer periods do not recur within one 512-term slab. */
+            int pa = kind == LONG_PERIOD ? 521 : 149;
+            int pb = kind == LONG_PERIOD ? 523 : 151;
+            x = (p % 2 ? .25f : .875f) + (p % pa) / 8192.f;
+            y = (p % 2 ? 1 : .125f) - (p % pb) / 8192.f;
+            /* Preserve a positive dot but break the initial sign runs
+               that would otherwise trigger the wide fallback. */
+            if (kind != POSITIVE && p % 11 == 2) {
+                x = -x;
+                y = -y;
+            }
         } else if (kind == DOTS) {
             x = ((p * 73 + p / 71) % 127 - 63) / 64.f;
             y = ((p * 47 + p / 17) % 113 - 56) / 64.f;
@@ -94,7 +105,51 @@ static int product(int m, int n, int k, enum input kind, int fail)
                 first_request);
         return 0;
     }
+    if (fail == REJECT_FIRST_AND_FOURTH && failures != 2) return 0;
     return bad == 0 && (!fail || failures);
+}
+
+/* The last few rows and columns form a patch of large dots across
+   both tile boundaries. The remaining outputs stay small. A late
+   allocation failure must not disturb the completed tiles or padding. */
+static int patch(int fail)
+{
+    enum { m = 145, n = 270, k = 4097, lda = k + 1, ldb = n + 3, ldc = n + 5 };
+    float *a = malloc(m * lda * sizeof(*a));
+    float *b = malloc(k * ldb * sizeof(*b));
+    float *c = malloc(m * ldc * sizeof(*c));
+    if (!a || !b || !c) exit(EXIT_FAILURE);
+    double expected[2][2] = {{0}};
+    for (int p = 0; p < k; ++p) {
+        uint32_t bits = (unsigned)p * UINT32_C(0x9e3779b9) + 71u;
+        bits = (bits ^ (bits >> 16)) * UINT32_C(0x7feb352d);
+        float shared = (bits >> 8) * 0x1p-23f - 1.f;
+        const float x[2] = {((p * 43 + 17) % 509 - 256) / 512.f, shared};
+        const float y[2] = {((p * 79 + 41) % 503 - 249) / 512.f, shared};
+        for (int i = 0; i < m; ++i) a[i * lda + p] = x[i >= 122];
+        for (int j = 0; j < ldb; ++j) b[p * ldb + j] = j < n ? y[j >= 248] : NAN;
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j) expected[i][j] += (double)x[i] * y[j];
+    }
+    for (int i = 0; i < m; ++i) a[i * lda + k] = NAN;
+    for (int p = 0; p < m * ldc; ++p) c[p] = NAN;
+    attempts = failures = 0;
+    reject_at = fail;
+    cob_sgemm_rowmajor(m, n, k, a, lda, b, ldb, c, ldc);
+    reject_at = 0;
+    int bad = 0;
+    for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < n; ++j)
+            if (!(fabs(c[i * ldc + j] - expected[i >= 122][j >= 248]) <= .002)) ++bad;
+        for (int j = n; j < ldc; ++j)
+            if (!isnan(c[i * ldc + j])) ++bad;
+    }
+    printf("Four partly filled tiles, requested failure %d, rejected %d of %d, %d wrong\n",
+           fail, failures, attempts, bad);
+    free(a);
+    free(b);
+    free(c);
+    return attempts >= 4 && (!fail || failures) && !bad;
 }
 
 int main(void)
@@ -110,10 +165,21 @@ int main(void)
     int ok = product(2560, 2560, 2560, SEPARATE, 0);
     ok &= product(2560, 2560, 2560, SPARSE, 1);
     ok &= product(17, 64, 511, REPEATED, 0);
-    ok &= product(19, 129, 4096, REPEATED, -1);
-    ok &= product(512, 1533, 9216, POSITIVE, 3);
+    ok &= product(19, 129, 4096, REPEATED, REJECT_ALL);
+    ok &= product(128, 511, 9216, POSITIVE, 1);
+    ok &= product(67, 521, 16383, BIASED, 0);
+    ok &= product(65, 130, 32769, BIASED, REJECT_ALL);
+    ok &= product(512, 1533, 9216, BIASED, 1);
+    ok &= product(67, 521, 16383, LONG_PERIOD, 0);
+    ok &= product(65, 130, 32769, LONG_PERIOD, REJECT_ALL);
+    /* Reject the combined workspace, let the fallback write its
+       first partial product, then reject the next panel. */
+    ok &= product(512, 1533, 9216, LONG_PERIOD, REJECT_FIRST_AND_FOURTH);
     /* A failed deinterleave buffer must fall back to the strided
        narrow kernel. All these dots are exactly representable. */
-    for (int n = 2; n <= 4; ++n) ok &= product(37, n, 1279, DOTS, -1);
+    for (int n = 2; n <= 4; ++n) ok &= product(37, n, 1279, DOTS, REJECT_ALL);
+    ok &= patch(0);
+    ok &= patch(3);
+    ok &= patch(REJECT_ALL);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

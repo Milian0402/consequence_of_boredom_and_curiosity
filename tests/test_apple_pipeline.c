@@ -14,7 +14,7 @@ extern int cob_sgemm_sme_fused_tiles(int, int, int, const float *, int, const fl
                                      int);
 
 enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC, NEAR_ONE, SEPARATE, SWAPPED, BANDS,
-               SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN };
+               SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN, BIASED, HALFWAY };
 
 enum { rows = 17, cols = 19, guard = 29 };
 
@@ -51,6 +51,19 @@ static float operand(enum fixture kind, int index, int p, int k, int right)
         uint32_t v = (key ^ (key >> 16)) * 0x7feb352du;
         int sign = (v >> 31) ? -1 : 1;
         return right ? sign * .5f : sign * (1 + (p * 199 + index * 47) % 509) / 1024.f;
+    }
+    case BIASED: {
+        /* Use independent positive values with many magnitudes. */
+        uint32_t v = (unsigned)p * (right ? 0x85ebca6bu : 0x9e3779b9u) + 71u * index;
+        v = (v ^ (v >> 16)) * 0x7feb352du;
+        return (v >> 9) * 0x1p-23f;
+    }
+    case HALFWAY: {
+        /* Choose each increment halfway between successive results
+           in a linear chain. Ties round up to an exact integer. */
+        int scale = 1;
+        while (scale <= p) scale *= 2;
+        return right ? 1.f - scale * 0x1p-25f : 1.f;
     }
     case COLUMN:
         if (!right) return 1.f;
@@ -125,7 +138,8 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
                 float actual = c[(size_t)i * ldc + j];
                 double expected = kind == COLUMN && j > 0 ? 0. : ref[i % rows][j % cols];
                 int approximate = kind == PERIODIC || kind == NEAR_ONE || kind == BANDS ||
-                                  kind == PULSES || kind == SIGNED_PULSES;
+                                  kind == PULSES || kind == SIGNED_PULSES || kind == BIASED ||
+                                  kind == HALFWAY;
                 if (approximate ? !(fabs(actual - expected) <= .002) : actual != (float)expected) {
                     fprintf(stderr, "at (%d,%d) got %g, expected %g\n", i, j, actual, expected);
                     ok = 0;
@@ -206,6 +220,97 @@ static int check_isolated_row(void)
     return ok;
 }
 
+/* An unsampled pair of nearly constant vectors among mixed signs can
+   round thousands of times in the same direction. Check all four pairs. */
+static int check_outlier(int n, int k, int row, int col, int mode, int pad)
+{
+    enum { m = 67 };
+    const int lda = k + pad, ldb = n + 3 * pad, ldc = n + 7 * pad;
+    float *a = matrix(m * lda), *b = matrix(k * ldb), *c = matrix(m * ldc);
+    double ref[2][2] = {{0}};
+    for (int p = 0; p < k; ++p) {
+        float x[2] = {((p * 43 + 17) % 509 - 256) / 512.f, 1.f};
+        float y[2] = {((p * 79 + 41) % 503 - 249) / 512.f, 1.f - 0x1p-17f};
+        if (mode == 1) {
+            /* The only shared vector is invisible to sampled pairs.
+               It has no short run of repeated magnitudes. */
+            uint32_t v = (unsigned)p * UINT32_C(0x9e3779b9) + 71u;
+            v = (v ^ (v >> 16)) * UINT32_C(0x7feb352d);
+            x[1] = y[1] = (v >> 8) * 0x1p-23f - 1.f;
+        } else if (mode == 2) {
+            /* A 448-term plateau with ordinary entries at both ends. */
+            if (p < 64 || p >= 512) {
+                x[1] = x[0];
+                y[1] = y[0];
+            } else {
+                y[1] = p < 475 ? 1.f - 0x1p-16f : -.999f;
+            }
+        }
+        for (int i = 0; i < m; ++i) a[i * lda + p] = x[i == row];
+        for (int j = 0; j < n; ++j) b[p * ldb + j] = y[j == col];
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j) ref[i][j] += (double)x[i] * y[j];
+    }
+    for (int i = 0; i < m * ldc; ++i) c[i] = NAN;
+    cob_sgemm_rowmajor(m, n, k, a, lda, b, ldb, c, ldc);
+    int ok = intact(a, m * lda) && intact(b, k * ldb) && intact(c, m * ldc);
+    for (int i = 0; i < m; ++i)
+        for (int j = 0; j < n; ++j)
+            if (!(fabs(c[i * ldc + j] - ref[i == row][j == col]) <= .002)) ok = 0;
+    if (mode == 1 && c[row * ldc + col] != (float)ref[1][1]) ok = 0;
+    for (int i = 0; i < m; ++i)
+        for (int j = n; j < ldc; ++j)
+            if (!isnan(c[i * ldc + j])) ok = 0;
+    if (!ok) fprintf(stderr, "Outlier at (%d,%d) got %.9g, expected %.9g\n", row, col,
+                     c[row * ldc + col], ref[1][1]);
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
+/* An unsampled column can be the only source of large rounding
+   errors. The patterns include an odd-length alternating column,
+   small decrements near one, and four repeating products. */
+static int check_periodic_column(int kind)
+{
+    const int m = kind ? 16 : 1, n = kind ? 64 : 128, k = kind ? 16384 : 8191;
+    const float step = 0x1p-17f;
+    const float x[] = {-1.f, .5f, .875f, 1.f};
+    const float y[] = {-1.f + step, .5f, .5f - 32 * step, 1.f - 12 * step};
+    const float delta[] = {1, 4, 8, 12};
+    float *a = matrix(m * k), *b = matrix(k * n), *c = matrix(m * n);
+    double ref[2] = {0};
+    for (int p = 0; p < k; ++p) {
+        float left = kind == 2 ? x[p % 4] : 1.f;
+        float rest = (p + 1) * 0x1p-13f;
+        for (int i = 0; i < m; ++i) a[i * k + p] = left;
+        if (kind == 2) {
+            b[p * n] = y[p % 4];
+            float u = (p + 1) * 0x1p-14f;
+            rest = copysignf((u * u) * (u * u), left);
+        } else if (kind == 1) {
+            b[p * n] = p % 256 == 0 ? -.125f : 1.f - delta[p % 4] * step;
+            rest = p ? (p + 1) * 0x1p-14f : -.125f;
+        } else {
+            b[p * n] = p % 2 ? 0.f : 1.f - 0x1p-18f;
+        }
+        for (int j = 1; j < n; ++j) b[p * n + j] = rest;
+        ref[0] += (double)left * b[p * n];
+        ref[1] += (double)left * rest;
+    }
+    cob_sgemm_rowmajor(m, n, k, a, k, b, n, c, n);
+    int ok = intact(a, m * k) && intact(b, k * n) && intact(c, m * n);
+    for (int i = 0; i < m; ++i)
+        for (int j = 0; j < n; ++j)
+            if (!(fabs(c[i * n + j] - ref[j != 0]) <= .002)) ok = 0;
+    if (!ok) fprintf(stderr, "Periodic case %d got %.9g, expected %.9g\n", kind, c[0], ref[0]);
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
 int main(void)
 {
     int sme = 0;
@@ -214,7 +319,18 @@ int main(void)
         puts("Skipping Apple pipeline tests on a CPU without SME2.1");
         return EXIT_SUCCESS;
     }
+    if (!check(16, 64, 301, 0, HALFWAY) || !check(16, 64, 302, 0, HALFWAY) ||
+        !check(17, 65, 319, 1, HALFWAY) || !check(33, 1, 448, 0, HALFWAY) ||
+        !check(33, 1, 1024, 1, HALFWAY))
+        return EXIT_FAILURE;
     if (!check_isolated_row() || !check_cancellation()) return EXIT_FAILURE;
+    for (int kind = 0; kind < 3; ++kind)
+        if (!check_periodic_column(kind)) return EXIT_FAILURE;
+    if (!check_outlier(32, 4337, 35, 23, 0, 1) || !check_outlier(3, 11043, 66, 2, 0, 1) ||
+        !check_outlier(141, 2679, 0, 0, 0, 1)) return EXIT_FAILURE;
+    for (int pad = 0; pad <= 1; ++pad)
+        if (!check_outlier(32, 4337, 35, 23, 1, pad) ||
+            !check_outlier(40, 2048, 35, 23, 2, pad)) return EXIT_FAILURE;
     const int cases[][3] = {
         {8, 8, 4},         {8, 8, 64},        {8, 16, 24},       {8, 32, 16},
         {16, 8, 32},       {16, 16, 12},      {16, 16, 17},      {16, 16, 20},
@@ -298,6 +414,32 @@ int main(void)
         {31, 2, 193},       {49, 3, 259},       {48, 4, 383},       {65, 4, 384},
         {151, 2, 4094},     {131, 3, 4099},     {521, 4, 4333},     {643, 2, 8371},
         {5, 3913, 1253},    {6, 3507, 1501},    {7, 4097, 1641},    {8, 2361, 2543},
+        /* Two and one ZA tiles per sixteen rows, with masked final loads,
+           near-conflicting row strides and a trailing group of rows. */
+        {32, 1, 128},       {64, 1, 192},       {96, 1, 512},       {128, 1, 1024},
+        {96, 1, 1088},      {64, 1, 1089},      {128, 1, 1152},     {64, 1, 1216},
+        {63, 1, 1408},      {65, 1, 1472},      {112, 1, 1535},     {129, 1, 1536},
+        {65, 1, 1537},      {127, 1, 1038},     {200, 1, 1051},     {3072, 1, 1024},
+        /* Resident B with narrow depth or an uneven last stripe. */
+        {256, 1024, 128},   {288, 1029, 191},   {37, 2323, 285},    {896, 896, 896},
+        {513, 1025, 2049},  {763, 1536, 6145},  {577, 1789, 3072},  {769, 2211, 4103},
+        /* Three row tiles with direct B or preparation of the next
+           64-column panel in groups of twelve depth terms. */
+        {18, 1416, 1851},   {35, 700, 2048},    {35, 700, 2560},    {35, 1500, 2048},
+        {35, 1500, 2560},   {33, 1536, 3081},   {48, 1537, 2179},   {39, 815, 4123},
+        {31, 2039, 1536},   {17, 1793, 1729},   {34, 385, 6859},    {43, 1024, 4613},
+        /* Pairwise reduction of four tiles and the depth check that follows. */
+        {1, 1, 2047},        {5, 1, 2048},        {16, 1, 2048},      {17, 1, 2049},
+        {23, 1, 2049},       {32, 1, 2047},       {33, 1, 2048},      {64, 1, 2049},
+        /* Masked row groups in the last one-column tile. */
+        {17, 1, 841},        {25, 1, 1088},      {29, 1, 1305},      {31, 1, 1517},
+        {33, 1, 773},        {34, 1, 511},       {45, 1, 1333},      {57, 1, 1518},
+        {62, 1, 1031},       {63, 1, 1079},      {89, 1, 1523},      {127, 1, 1536},
+        /* An odd count of 64-column groups, and just enough spare tiles
+           for the next depth slab with and without a short final row. */
+        {1024, 1028, 4095},  {256, 1089, 3071},  {80, 640, 3072},     {80, 704, 2560},
+        {81, 655, 3072},     {96, 531, 2816},    {49, 589, 1998},     {69, 1501, 1299},
+        {176, 1500, 1408},   {128, 1500, 1280},  {224, 1536, 1664},   {511, 770, 3073},
         /* Balanced depth slices, complete and incomplete 64-column tiles. */
         {511, 171, 769},    {512, 128, 769},    {513, 195, 2051},   {539, 321, 4097},
         {525, 512, 3613},   {1031, 513, 1536},  {1024, 1024, 4099}, {1025, 996, 2191},
@@ -341,9 +483,18 @@ int main(void)
     /* Multiple output chunks in each direction and a short final K slice. */
     if (!check(513, 129, 8195, 1, POSITIVE) || !check(17, 1025, 24577, 1, POSITIVE))
         return EXIT_FAILURE;
+    /* Long biased reductions must overwrite every element, including
+       the trailing rows and columns in a second workspace block. */
+    if (!check(515, 514, 8195, 1, BIASED) || !check(64, 129, 16383, 0, BIASED) ||
+        !check(131, 259, 24578, 1, BIASED) || !check(127, 195, 32768, 0, BIASED) ||
+        !check(33, 130, 32769, 1, BIASED) || !check(49, 257, 65535, 1, BIASED))
+        return EXIT_FAILURE;
     /* Each term is 0.5 + 2^-16. A naive 1024-term sum loses half the
        increments. Cross both boundaries of the wider workspace. */
     if (!check(17, 128, 4096, 1, PARALLEL) || !check(513, 515, 1025, 1, PARALLEL))
+        return EXIT_FAILURE;
+    if (!check(128, 1, 1088, 0, NEAR_ONE) || !check(64, 1, 1089, 0, PULSES) ||
+        !check(96, 1, 1536, 0, NEAR_ONE) || !check(129, 1, 1535, 0, SIGNED_PULSES))
         return EXIT_FAILURE;
     /* Coherence checks also cover a single dot and long, thin products. */
     if (!check(1, 1, 65536, 1, PARALLEL) || !check(1, 128, 65536, 1, PARALLEL) ||
@@ -363,6 +514,6 @@ int main(void)
         !check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 44);
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 69);
     return EXIT_SUCCESS;
 }

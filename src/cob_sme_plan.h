@@ -32,7 +32,7 @@ enum cob_sme_plan {
 
 /* Below this threshold the one-column kernel limits each partial
    sum directly. At and above it the caller checks the input first. */
-enum { COB_SME_COLUMN_SCAN = 4096 };
+enum { COB_SME_COLUMN_SCAN = 2049, COB_SME_DOT_SCAN = 302 };
 
 /* One group of 64 partial sums per output. Deinterleaving B
    and writing the result in row order both require compact strides. */
@@ -48,10 +48,31 @@ static inline int cob_sme_tall_panel(int m, int n, int k)
     return m >= 512 && n >= 128 && k > 768 && (n <= 512 || (m >= 1024 && n <= 1024 && k > 2048));
 }
 
+/* Reusing B through L2 costs one read per 16 rows. The third tile
+   needs a smaller panel to keep its second read in cache. */
+static inline int cob_sme_direct_panel(size_t m, size_t n, size_t k)
+{
+    return m <= 48 && n * k <= (size_t)(m <= 32 ? 3072 : 2048) * 1024;
+}
+
+/* Single-panel streaming fits deeper slices when B has moderate
+   width. At multiples of 512 columns prefer shorter access patterns
+   for compact matrices with long strides. */
+static inline int cob_sme_mid_panel(int m, int n, int k)
+{
+    if (m < 49 || m > 512 || n <= 512 || n > 2304 || k < 768 || k > 3072) return 0;
+    if (m < 64 && k <= 1152) return 0;
+    return n % 512 || (k <= 1536 && m >= 96);
+}
+
 /* The shorter groups keep all row tiles busy even at low heights,
    or when the output ends between full 256-column groups. */
 static inline int cob_sme_strip_width(int m, int n, int k)
 {
+    /* Three row tiles can prepare the next single panel of B in
+       three equal steps. On wider products use adjacent panels. */
+    if (m >= 33 && m <= 48 && n >= 512 && n <= 2304 && k > 1152) return n <= 1536 ? 64 : 128;
+    if (cob_sme_mid_panel(m, n, k)) return 64;
     if (m >= 49 && m <= 224 && n >= 256 && n % 256 && k >= 3072 &&
         (n <= 2048 || (!(n % 64) && n <= 4096)))
         return 64;
@@ -64,14 +85,23 @@ static inline enum cob_sme_plan cob_sme_classical_plan(int m, int n, int k, int 
     /* On a wide, shallow product, packing a wider stripe once avoids
        both strided cache conflicts and repeated transposes of A. */
     if (m >= 64 && k >= 16 && k <= 192 &&
-        (n >= 3072 || (m >= 256 && n >= 1536 && (size_t)n * k >= 128 * 1024)))
+        (n >= 3072 || (m >= 256 && (n >= 1536 || (n >= 768 && (n % 64 || !(ldb % 512)))) &&
+                       (size_t)n * k >= 128 * 1024)))
         return COB_SME_RESIDENT;
     if (m >= 17 && n < 64) return COB_SME_NARROW;
     if (cob_sme_tall_panel(m, n, k)) return COB_SME_RESIDENT;
-    /* The direct transpose holds 768 depth elements. On uneven wide
-       panels the second pass over C costs more than packing B once. */
-    if (m >= 256 && n > 512 && n <= 2304 && n % 64 && k > 768 && k <= 1152 && k <= max_depth)
+    if (cob_sme_mid_panel(m, n, k)) return COB_SME_COLUMNS;
+    /* The direct transpose holds 768 depth elements. For a wider
+       output the second pass over C costs more than packing B once. */
+    if (m >= 256 && n > 512 && n <= 2304 && k > 768 && k <= 1152 && k <= max_depth)
         return COB_SME_RESIDENT;
+    if (m >= 17 && m <= 48 && n > 2304 && n <= 3072 && ldb % 512 && k <= 384 &&
+        (size_t)n * k <= 768 * 1024)
+        return COB_SME_DIRECT;
+    /* Two or three row tiles can reuse B directly when the whole
+       input fits in part of L2. Deeper products stream B instead. */
+    if (m >= 17 && n >= 256 && n <= 2304 && k > 768 && cob_sme_direct_panel(m, n, k))
+        return COB_SME_DIRECT;
     if (cob_sme_strip_width(m, n, k) < 256) return COB_SME_COLUMNS;
     /* Avoid repeated strided reads of B once the panel outgrows L2
        or its row stride maps the same columns to too few cache sets. */
@@ -96,6 +126,9 @@ static inline enum cob_sme_plan cob_sme_classical_plan(int m, int n, int k, int 
     if (m > 512 && m <= 2048 && n >= 2304 && k > max_depth) return COB_SME_COLUMNS;
     if (m >= 17 && m <= 512 && n >= 256 && k >= 64 && (m < 256 || n >= 2 * m))
         return COB_SME_COLUMNS;
+    /* Outside the wide-output path, balance a deep reduction over
+       compact B stripes. This also covers incomplete 64-row blocks. */
+    if (m > 512 && n > 1024 && k > 2048) return COB_SME_RESIDENT;
     if (m >= 256 && n >= 128 && k >= 128) return COB_SME_ROWS;
     return COB_SME_PACKED;
 }
