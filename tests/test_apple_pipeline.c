@@ -896,6 +896,13 @@ int main(void)
         int m, n, k, pad;
         enum gap gaps;
     } reciprocal[] = {
+        /* Each short row count, including the last lane of a
+           four-column group that overlaps the previous group. */
+        {1, 4, 2197, 1, NO_GAP},
+        {2, 5, 2197, 3, LONG_GAP},
+        {3, 63, 2247, 1, PERIODIC_GAPS},
+        {4, 257, 2304, 2, NO_GAP},
+        {4, 519, 4097, 0, LONG_GAP},
         {17, 63, 875, 0, NO_GAP},
         {17, 63, 1319, 0, LONG_GAP},
         {17, 63, 1152, 0, PERIODIC_GAPS},

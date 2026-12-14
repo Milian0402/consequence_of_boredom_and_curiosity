@@ -69,7 +69,7 @@ static inline void cob_ratio_columns(const float *b, size_t ldb, size_t n, uint1
     }
 }
 
-static __attribute__((noinline)) int cob_ratio_probe(size_t m, size_t n, const float *a, size_t lda,
+static __attribute__((noinline)) int cob_ratio_index(size_t m, size_t n, const float *a, size_t lda,
                                                      const float *b, size_t ldb)
 {
     /* Three disjoint pairs leave two chances when one is interrupted.
@@ -133,6 +133,49 @@ static __attribute__((noinline)) int cob_ratio_probe(size_t m, size_t n, const f
     }
     free(space);
     return 0;
+}
+
+/* With up to four rows the index would check every matching key.
+   Test the necessary product gap in four columns at once, then apply
+   the same key and window checks to any surviving group. */
+static inline int cob_ratio_few(size_t rows, size_t n, const float *a, size_t lda, const float *b,
+                                size_t ldb)
+{
+    for (size_t p = 0; p < 6; p += 2) {
+        for (size_t t = 0; t < n; t += 4) {
+            const size_t j = t + 4 <= n ? t : n - 4;
+            const float32x4_t x = vld1q_f32(b + p * ldb + j), y = vld1q_f32(b + (p + 1) * ldb + j);
+            uint32x4_t any = vdupq_n_u32(0);
+            for (size_t i = 0; i < rows; i++) {
+                const float *row = a + i * lda;
+                const float32x4_t q = vabsq_f32(vmulq_n_f32(x, row[p]));
+                const float32x4_t r = vabsq_f32(vmulq_n_f32(y, row[p + 1]));
+                const float32x4_t tolerance = vmulq_n_f32(q, .000125f);
+                const uint32x4_t close = vcleq_f32(vabdq_f32(q, r), tolerance);
+                any = vorrq_u32(any, vandq_u32(close, vcgeq_f32(q, vdupq_n_f32(0x1p-7f))));
+            }
+            if (!vmaxvq_u32(any)) continue;
+            for (size_t c = 0; c < 4; c++) {
+                const float *col = b + j + c;
+                unsigned key = cob_ratio_key(col[(p + 1) * ldb], col[p * ldb]);
+                if (!key) continue;
+                for (size_t i = 0; i < rows; i++) {
+                    const float *row = a + i * lda;
+                    if (cob_ratio_key(row[p], row[p + 1]) == key &&
+                        cob_ratio_confirm(row, col, ldb, p))
+                        return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static inline int cob_ratio_probe(size_t m, size_t n, const float *a, size_t lda, const float *b,
+                                  size_t ldb)
+{
+    if (n < 4 || m > 4) return cob_ratio_index(m, n, a, lda, b, ldb);
+    return cob_ratio_few(m, n, a, lda, b, ldb);
 }
 
 static inline int cob_ratio_pairs(size_t m, size_t n, size_t k, const float *a, size_t lda,
