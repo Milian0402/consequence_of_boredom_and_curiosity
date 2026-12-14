@@ -79,3 +79,18 @@ python3 tools/apple-extra/extra.py build/variants --variants
 
 - `v92` uses [ARMv9.2-gemm](https://github.com/vlovero/ARMv9.2-gemm/tree/def9a17f5527366c37a0ad378ec06de6adfbcb93) with OpenMP disabled. It calls the Fortran entry point to compute Cᵀ = Bᵀ Aᵀ in the original buffers. The kernel reuses per-thread workspace and packs the inputs within each call.
 - `hpc` and `hdirect` run the one-thread packed and direct-B [hpc-math-core kernels](https://github.com/vdeviatkov/hpc-math-core/blob/c297b0bfa8f05a85d6e0e23ac6fca20b94621985/benchmarks/sme_params.hpp) with the project's measured tile and block sizes. The [build script](variants.sh) adds a non-owning matrix constructor to an extracted copy of the header so the kernel can operate on caller buffers. It preserves all internal pack allocations and the original computational source.
+
+## Comparing all four fields
+
+First replay the raw files in each field to verify its summary. The [combined report](compare.py) takes four folders named `next` (the primary field), `extra`, `variants` and `legacy`. It checks that all four used the same primary binaries. It combines only ratios measured against COB within the same process, shape, seed and round. It never divides times from different runs.
+
+```sh
+python3 tools/apple-extra/compare.py ARCHIVE --table ARCHIVE/field.csv
+python3 tools/apple-extra/compare.py ARCHIVE
+```
+
+- `speed` uses each of the 14 original rivals in the primary field. For each additional rival it uses that rival’s full four-seed run. This gives 30 distinct configurations on the 35 public shapes and 22 on the other 55. Each shape gets one vote. An empty cell means the configuration did not run on the panel.
+- `repeat_speed` also gives recurring rivals every opportunity to win on different data and against different neighbors. It takes the lowest score among all applicable four-seed comparisons. `base_repeat_speed` uses the previous COB in the same way.
+- `worst_seed` is the minimum over every available field and individual seed on that shape. A value above one means COB led every such test. This is a sensitivity check that deliberately selects unfavorable runs.
+
+Each summary column prints a lead count and geometric mean. These comparisons extend the original ranking, which remains a separate experiment. They exclude the distinct small-square, narrow-row and fast algorithm tests.
