@@ -12,7 +12,7 @@ from pairs import COB, RIVALS, digest, manifest, require, verify
 
 FIRST = "8dd7d095aba8e04664c9fd8759e6e0b525a4211d"
 SEEDS = (39019, 40528, 48907, 51732)
-WORK = dict(tiny=8_000_000, thin=100_000_000, long=10**9, medium=10**9)
+WORK = dict(tiny=32_000_000, thin=100_000_000, long=10**9, medium=10**9)
 HERE = Path(__file__).resolve().parent
 
 
