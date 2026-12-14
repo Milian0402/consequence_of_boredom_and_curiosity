@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from transitions import check_target, evaluate, independent, linked, tails
+from transitions import check_target, evaluate, independent, linked, scaled, tails
 
 
 def multiply(m, n, k, a, lda, b, ldb, c, ldc):
@@ -23,16 +23,29 @@ class TransitionTest(unittest.TestCase):
     def test_repeated_background(self):
         def perturb(*args):
             multiply(*args)
-            # Entry (0, 1) is outside the planted dot in both examples.
+            # Entry (0, 1) is outside the planted dot in all three examples.
             ctypes.c_float.from_address(args[-2] + ctypes.sizeof(ctypes.c_float)).value += .25
 
-        for case in (next(tails()), next(linked())):
+        for case in (next(tails()), next(linked()), next(scaled())):
             self.assertNotEqual(case[5:7], (0, 1))
             correct, wrong = evaluate({"reference": multiply, "off": perturb}, *case)
             self.assertEqual(correct[-1], 1)
             self.assertEqual(correct[8], wrong[8])
             self.assertGreater(wrong[-2], .24)
             self.assertEqual(wrong[-1], 0)
+
+    def test_scaled_background(self):
+        case = next(scaled(count=1))
+        self.assertEqual(case[:3], ("mult_0_4_5_0.5_0.4296875_16_0.625", 8, 73))
+        self.assertEqual(case[5:7], (0, 55))
+        for v in case[3:5] + case[7:]:
+            self.assertEqual(v.dtype, np.float32)
+            self.assertEqual(v.shape, (1152,))
+            self.assertLessEqual(np.max(np.abs(v)), 1.)
+        self.assertLessEqual(np.max(np.abs(case[3:5])), .625)
+        ref, = evaluate({"reference": multiply}, *case)
+        self.assertAlmostEqual(ref[7], -52.88720073439955)
+        self.assertEqual(ref[-1], 1)
 
     def test_random_background(self):
         case = next(independent(count=1))

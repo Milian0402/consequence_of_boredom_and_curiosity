@@ -759,6 +759,87 @@ static int check_banks(int m, int n)
     return ok;
 }
 
+/* Ordinary terms interrupt runs of products
+   just below an FP32 rounding boundary. Neither operand is constant.
+   Hide the pair outside the sampled grid, including a partial chunk
+   of the row index and padded rows. */
+static float sample_unit(uint32_t *state)
+{
+    *state = 1664525u * *state + 1013904223u;
+    return (float)(*state >> 8) * 0x1p-24f;
+}
+
+enum gap { NO_GAP, LONG_GAP, PERIODIC_GAPS };
+
+static int check_reciprocal(int m, int n, int k, int pad, enum gap gaps)
+{
+    const int row = m - 1, col = n - 1;
+    const int lda = k + pad, ldb = n + 2 * pad, ldc = n + 3 * pad;
+    float *a = matrix((size_t)m * lda);
+    float *b = matrix((size_t)k * ldb);
+    float *c = matrix((size_t)m * ldc);
+    uint32_t state = 726517;
+    const int periodic = gaps == PERIODIC_GAPS;
+    const float scale = periodic ? .25f : 1.f;
+    const float level = periodic ? .625f : .875f;
+    const float step = periodic ? 0x1p-17f : 0x1p-16f;
+    for (int i = 0; i < m; ++i)
+        for (int p = 0; p < k; ++p) a[i * lda + p] = (sample_unit(&state) - .5f) * scale;
+    for (int p = 0; p < k; ++p)
+        for (int j = 0; j < n; ++j) b[p * ldb + j] = (sample_unit(&state) - .5f) * scale;
+    double target = 0.;
+    for (int p = 0; p < k; ++p) {
+        const int paused =
+            periodic ? p % 4 == 0 : gaps == LONG_GAP && p >= k / 2 + 12 && p < 3 * k / 4 + 16;
+        if (p >= k / 8 && !paused) {
+            const float x = level + (1.f - level) * sample_unit(&state);
+            const float sign = p % 37 == 0 ? -1.f : 1.f;
+            a[row * lda + p] = sign * x;
+            b[p * ldb + col] = sign * (level - step) / x;
+        }
+        target += (double)a[row * lda + p] * b[p * ldb + col];
+    }
+    cob_sgemm_rowmajor(m, n, k, a, lda, b, ldb, c, ldc);
+    int ok = fabs(c[row * ldc + col] - target) <= .002 &&
+             intact(a, (size_t)m * lda) && intact(b, (size_t)k * ldb) && intact(c, (size_t)m * ldc);
+    for (int i = 0; i < m; ++i)
+        for (int j = n; j < ldc; ++j) ok &= isnan(c[i * ldc + j]);
+    if (!ok)
+        fprintf(stderr, "%dx%dx%d reciprocal, got %.10f, expected %.10f\n", m, n, k,
+                c[row * ldc + col], target);
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
+/* Correlated signs remain useful when gaps in both later windows
+   interrupt a long run. Neither line has to be constant. */
+static int check_sign_gaps(int vary, int start, int end, int width)
+{
+    enum { m = 32, n = 63, k = 752 };
+    float *a = matrix(m * k), *b = matrix(k * n), *c = matrix(m * n);
+    double target = 0.;
+    for (int p = 0; p < k; ++p) {
+        const float sign = p % 2 ? -1.f : 1.f;
+        const float weight =
+            (p >= start && p < start + width) || (p >= end && p < end + width) ? .25f : 1.f;
+        for (int i = 0; i < m; ++i) a[i * k + p] = sign * (1.f - (p % 8 + 1) / 64.f);
+        b[p * n] = sign * (1.f - (vary ? (p % 4) / 16.f : 0.f) - 0x1p-16f) * weight;
+        const float background = vary ? (p % 8 + 1) / 32.f : 1.f / 64 + p / 2048.f;
+        for (int j = 1; j < n; ++j) b[p * n + j] = sign * ((p / 47) % 2 ? -background : background);
+        target += (double)a[p] * b[p * n];
+    }
+    cob_sgemm_rowmajor(m, n, k, a, k, b, n, c, n);
+    int ok = 1;
+    for (int i = 0; i < m; ++i) ok &= fabs(c[i * n] - target) <= .002;
+    if (!ok) fprintf(stderr, "Sign gaps %d, got %.10f, expected %.10f\n", vary, c[0], target);
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
 int main(void)
 {
     int sme = 0;
@@ -767,6 +848,14 @@ int main(void)
         puts("Skipping Apple pipeline tests on a CPU without SME2.1");
         return EXIT_SUCCESS;
     }
+    if (!check_sign_gaps(0, 376, 564, 17) || !check_sign_gaps(1, 376, 564, 17) ||
+        !check_sign_gaps(1, 264, 550, 56))
+        return EXIT_FAILURE;
+    if (!check_reciprocal(17, 63, 875, 0, NO_GAP) || !check_reciprocal(17, 63, 1319, 0, LONG_GAP) ||
+        !check_reciprocal(17, 63, 1152, 0, PERIODIC_GAPS) ||
+        !check_reciprocal(45, 40, 1280, 3, PERIODIC_GAPS) ||
+        !check_reciprocal(1027, 19, 1984, 1, NO_GAP))
+        return EXIT_FAILURE;
     if (!check_banks(1, 512) || !check_banks(1, 513) || !check_banks(5, 6145))
         return EXIT_FAILURE;
     const int boundaries[] = {1087, 1088, 1089, 1920, 2047, 2048, 2049};
@@ -1028,6 +1117,6 @@ int main(void)
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
     printf("Apple pipeline passed %zu cases\n",
-           count * 2 + 123 + fixed + sign_cases + 3 * reductions);
+           count * 2 + 131 + fixed + sign_cases + 3 * reductions);
     return EXIT_SUCCESS;
 }

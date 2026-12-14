@@ -124,12 +124,13 @@ python3 tools/apple-pairs/chains.py
 
 - `tails` checks all outputs of 26,624 products. The inserted vectors include runs, gradual drift and cancellation.
 - `linked` checks all outputs of 35,280 products. Each input can have substantial variation even as the magnitude of the product stays almost constant.
-- `independent` generates 4,608 products with a separate random background at each entry. It checks the planted dot for accuracy and the entire output for finiteness. Use `--seed` and `--count` to draw another set.
+- `scaled` checks all outputs of 8,192 products. The background scale varies independently of the planted signal. Random and periodic interruptions can hide an otherwise strong pair.
+- `independent` generates 4,608 products with a separate random background at each entry. It checks the planted dot for accuracy and the entire output for finiteness. Use `--seed` and `--count` with `independent` or `scaled` to draw another set.
 
-Each reference dot uses binary64 products and `math.fsum`. The two exhaustive checks repeat background rows and columns, so four reference dots cover every entry. The optional `--before` argument adds a comparison on the same buffers. Only errors in the new build affect the exit status.
+Each reference dot uses binary64 products and `math.fsum`. The three exhaustive checks repeat background rows and columns, so four reference dots cover every entry. The optional `--before` argument adds a comparison on the same buffers. Only errors in the new build affect the exit status.
 
 ```sh
-for suite in tails linked independent
+for suite in tails linked scaled independent
 do
     python3 tools/apple-pairs/transitions.py build/followup --suite "$suite" \
         --before build/before.dylib > "build/$suite.csv" || exit 1

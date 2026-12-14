@@ -409,6 +409,7 @@ static inline int cob_sme_over(const float *out, size_t count, float bound)
 }
 
 #include "cob_sme_signs.inc"
+#include "cob_sme_ratios.inc"
 
 /* Check the cheaper side first. A sign run by itself only needs shorter
    reductions. Low variation in either operand calls for wider sums if
@@ -445,8 +446,13 @@ static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const flo
     if (result == COB_DOTS_PARALLEL || result == COB_DOTS_SPARSE) return result;
     const int left = (m <= 2 && n > 1) || (size_t)n > 2 * (size_t)m;
     enum cob_sme_run x = left ? cob_sme_row_run(a, lda, m, k) : cob_sme_column_run(b, ldb, n, k);
+    /* The central sign window and the later magnitude probes are
+       independent. Interruptions can hide a signal in either one. */
     if ((k >= COB_WINDOW_MIN || (k >= 512 && m >= 5 && n >= 16 && result == COB_DOTS_MIXED)) &&
         cob_sign_pairs(m, n, k, a, lda, b, ldb))
+        return COB_DOTS_PARALLEL;
+    if (k >= 512 && n > 1 && cob_sme_pair_candidate(m, n, k, a, lda, b, ldb) &&
+        cob_ratio_pairs(m, n, k, a, lda, b, ldb))
         return COB_DOTS_PARALLEL;
     if (!x && result == COB_DOTS_MIXED) return result;
     if (x == COB_RUN_LOW_VARIATION && result == COB_DOTS_COHERENT) return COB_DOTS_PARALLEL;
