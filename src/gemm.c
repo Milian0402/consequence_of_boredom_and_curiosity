@@ -2888,6 +2888,65 @@ static int cob_sgemm_rowmajor_amx_skinny_pack_b_chunks(
 }
 #endif
 
+#if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME) && defined(COB_USE_APPLE_AMX)
+extern int cob_sme_reuse(size_t, size_t, size_t, const float *, size_t, const float *, float *,
+                         size_t, float *, size_t, size_t);
+
+/* Packing rounds each panel up to 32 even for a leading submatrix.
+   Validate the requested span before either SME or the older fallback
+   can read a 32-wide descriptor. Both inputs retain their original K. */
+static int cob_short_panel(int count, int k, int width, size_t bytes)
+{
+    return width == 32 && bytes / sizeof(float) < (((size_t)count + 31) & ~(size_t)31) * k;
+}
+
+static int cob_reuse_candidate(int m, int n, int k, int ldc, int unaligned, int both)
+{
+    if (m < 16 || n < 16 || k < 16) return 0;
+    /* AMX needs a temporary row for unaligned stores and incomplete
+       16-column groups. The streaming stores can be predicated directly.
+       For packed B, also avoid the partial-panel A packing loop. */
+    const int partial = (m | n) & 31;
+    if (unaligned || ldc % 16 || n % 16 || (!both && partial && n >= 32))
+        return cob_apple_sme2p1_available();
+    /* Long K panels are costly to reread. With two packed inputs
+       the tall case has no transpose cost. With B alone, reuse a
+       smaller A block across all columns of a wide product. */
+    if (k > 2048 && m >= (both ? 512 : 1024) && n >= 64 && (size_t)m >= 2 * (size_t)n)
+        return cob_apple_sme2p1_available();
+    if (!both && k > 2048 && m >= 128 && m <= 256 && n >= 1024)
+        return cob_apple_sme2p1_available();
+    return 0;
+}
+
+static int cob_try_reuse(int m, int n, int k, const float *a, int lda, const cob_packed_a_f32 *pa,
+                         const cob_packed_b_f32 *pb, float *c, int ldc)
+{
+    if (pb->nr != 32 || (pa && pa->mr != 32) ||
+        !cob_reuse_candidate(m, n, k, ldc, (uintptr_t)c % 64 != 0, pa != NULL))
+        return 0;
+
+    const size_t rows = ((size_t)m + 31) / 32 * 32;
+    const size_t cols = ((size_t)n + 31) / 32 * 32;
+    const size_t count = (size_t)(m - 1) * ldc + n;
+    if (cob_f32_ranges_overlap(c, count, pb->data, cols * k) ||
+        cob_f32_ranges_overlap(c, count, a, pa ? rows * k : (size_t)(m - 1) * lda + k))
+        return 0;
+
+    /* A packed A requires no scratch. Otherwise use at most 2 MiB. */
+    const size_t mc = rows < 128 ? rows : 128;
+    const size_t kc = k < 4096 ? k : 4096;
+    float *work = NULL;
+    if (!pa) {
+        work = cob_aligned_alloc(128, mc * kc * sizeof(float));
+        if (!work) return 0;
+    }
+    const int ok = cob_sme_reuse(m, n, k, a, lda, pb->data, c, ldc, work, mc, kc);
+    if (work) free(work);
+    return ok;
+}
+#endif
+
 void cob_sgemm_rowmajor_packed_b(
     int m,
     int n,
@@ -2903,6 +2962,10 @@ void cob_sgemm_rowmajor_packed_b(
         packed_b->data != NULL && packed_b->k == k && packed_b->n >= n &&
         lda >= k && ldc >= n) {
 #if defined(COB_USE_APPLE_SME)
+#if defined(COB_WITH_STRASSEN_SME_LEAF)
+        if (cob_short_panel(n, k, packed_b->nr, packed_b->bytes)) return;
+        if (cob_try_reuse(m, n, k, a, lda, NULL, packed_b, c, ldc)) return;
+#endif
         if (cob_sgemm_rowmajor_sme_from_packed_b32(m, n, k, a, lda, packed_b, c, ldc)) {
             return;
         }
@@ -2930,6 +2993,11 @@ void cob_sgemm_rowmajor_packed_ab(
     if (m > 0 && n > 0 && k > 0 && packed_a != NULL && packed_b != NULL && c != NULL &&
         packed_a->data != NULL && packed_b->data != NULL && packed_a->k == k &&
         packed_b->k == k && packed_a->m >= m && packed_b->n >= n && ldc >= n) {
+#if defined(COB_WITH_STRASSEN_SME_LEAF) && defined(COB_USE_APPLE_SME)
+        if (cob_short_panel(m, k, packed_a->mr, packed_a->bytes) ||
+            cob_short_panel(n, k, packed_b->nr, packed_b->bytes)) return;
+        if (cob_try_reuse(m, n, k, packed_a->data, 0, packed_a, packed_b, c, ldc)) return;
+#endif
         if (cob_sgemm_rowmajor_amx_from_packed_ab32(m, n, k, packed_a, packed_b, c, ldc)) {
             return;
         }
@@ -4469,6 +4537,18 @@ extern int cob_sgemm_sme_tiny(int m, int n, int k, const float* a, int lda,
 #endif
 
 #if defined(COB_WITH_STRASSEN_SME_LEAF)
+/* bench_gemm uses compact strides and 128-byte aligned storage. */
+__attribute__((visibility("hidden")))
+int cob_apple_reuse_hint(int m, int n, int k, int both)
+{
+#if defined(COB_USE_APPLE_SME) && defined(COB_USE_APPLE_AMX)
+    return cob_reuse_candidate(m, n, k, n, 0, both);
+#else
+    (void)m; (void)n; (void)k; (void)both;
+    return 0;
+#endif
+}
+
 /* For bench_gemm only. Predict the preferred path for its compact,
    disjoint inputs using the same selectors as the product. Allocation
    failures can still send the call to a fallback. No tracing or counters

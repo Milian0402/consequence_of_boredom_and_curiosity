@@ -88,14 +88,14 @@ COB_SME_INLINE int cob_sme_gram_pack(size_t m, size_t k, const float *a, size_t 
     return 1;
 }
 
-/* A 32-by-32 tile fills ZA and serves both triangles. Consume two
-   padded depth positions with each four-vector load. */
-COB_SME_INLINE void cob_sme_gram_tile(size_t depth, const float *a,
+/* The Gram and packed interfaces share a 32-by-32 tile. The
+   caller supplies the initial ZA contents and an even depth.
+   Consume two depth positions with each four-vector load. */
+COB_SME_INLINE void cob_sme_accum32_even(size_t depth, const float *a,
                                       const float *b) __arm_streaming __arm_inout("za")
 {
     const svbool_t pg = svptrue_b32();
     const svcount_t all = svptrue_c32();
-    svzero_za();
 #pragma clang loop unroll_count(2)
     for (size_t t = 0; t < depth; t += 2) {
         const svfloat32x4_t x = svld1_f32_x4(all, a + 32 * t), y = svld1_f32_x4(all, b + 32 * t);
@@ -115,7 +115,7 @@ COB_SME_INLINE void cob_sme_gram_tile(size_t depth, const float *a,
 /* Read the lower tile horizontally. On the final pass write the
    combined result back to ZA so a vertical read produces the other
    triangle without fetching or adding another partial sum. */
-COB_SME_INLINE void cob_sme_gram_drain(size_t rows, size_t cols, float *out, size_t ldc, bool copy,
+COB_SME_INLINE void cob_sme_drain32(size_t rows, size_t cols, float *out, size_t ldc, bool copy,
                                        bool add, bool reuse) __arm_streaming __arm_inout("za")
 {
     const svbool_t pg = svptrue_b32();
@@ -176,11 +176,12 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_gram_compute(
             for (size_t j = 0; j < limit; j += 32)
                 for (size_t i = j > ib ? j : ib; i < limit; i += 32) {
                     const size_t rows = min_size(m - i, 32), cols = min_size(m - j, 32);
-                    cob_sme_gram_tile(span, packed + i * kp + p * 32, packed + j * kp + p * 32);
+                    svzero_za();
+                    cob_sme_accum32_even(span, packed + i * kp + p * 32, packed + j * kp + p * 32);
                     const bool upper = i != j && p + span == kp;
-                    cob_sme_gram_drain(rows, cols, c + i * ldc + j, ldc, false, p != 0, p && upper);
+                    cob_sme_drain32(rows, cols, c + i * ldc + j, ldc, false, p != 0, p && upper);
                     if (upper)
-                        cob_sme_gram_drain(cols, rows, c + j * ldc + i, ldc, true, false, false);
+                        cob_sme_drain32(cols, rows, c + j * ldc + i, ldc, true, false, false);
                 }
             /* The diagonal is restored from FP64 norms by the caller.
                Inspect only initialized tiles in the lower triangle. */

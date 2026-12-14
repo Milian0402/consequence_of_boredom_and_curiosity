@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
@@ -48,8 +49,22 @@ static float sample(int i, int d)
     return i < 5 ? sign * (1 + (d * 199 + i * 47) % 511) / 1024.f : sign * .5f;
 }
 
+/* Place the last packed panel against a guard page. Protect the
+   entire data region as well, since callers can reuse the panels. */
+static struct storage guarded_copy(const float *data, size_t bytes, int left)
+{
+    struct storage s = allocate(bytes / sizeof(float), left);
+    memcpy(s.data, data, bytes);
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (mprotect(s.start + page, s.bytes - 2 * page, PROT_READ)) {
+        perror("protect packed operand");
+        exit(EXIT_FAILURE);
+    }
+    return s;
+}
+
 static int cases;
-static void check(int m, int n, int k)
+static void check_inputs(int m, int n, int k, int packed)
 {
     double values[5][7] = {{0}};
     for (int p = 0; p < k; ++p)
@@ -63,20 +78,52 @@ static void check(int m, int n, int k)
             for (int p = 0; p < k; ++p) a.data[i * k + p] = sample(i % 5, p);
         for (int p = 0; p < k; ++p)
             for (int j = 0; j < n; ++j) b.data[p * n + j] = sample(j % 7 + 5, k - 1 - p);
-        for (int i = 0; i < m * n; ++i) c.data[i] = NAN;
-        cob_sgemm_rowmajor(m, n, k, a.data, k, b.data, n, c.data, n);
-        for (int i = 0; i < m; ++i)
-            for (int j = 0; j < n; ++j)
-                if (c.data[i * n + j] != values[i % 5][j % 7]) {
-                    fprintf(stderr, "%d x %d x %d left %d [%d,%d] got %g expected %g\n", m, n, k,
-                            left, i, j, c.data[i * n + j], values[i % 5][j % 7]);
-                    exit(EXIT_FAILURE);
-                }
+        cob_packed_a_f32 orig_a = {0}, pa;
+        cob_packed_b_f32 orig_b = {0}, pb;
+        struct storage x = {0}, y = {0};
+        if (packed) {
+            if (cob_sgemm_pack_a(&orig_a, m, k, a.data, k) ||
+                cob_sgemm_pack_b(&orig_b, k, n, b.data, n))
+                exit(EXIT_FAILURE);
+            x = guarded_copy(orig_a.data, orig_a.bytes, left);
+            y = guarded_copy(orig_b.data, orig_b.bytes, left);
+            pa = orig_a;
+            pb = orig_b;
+            pa.data = x.data;
+            pb.data = y.data;
+        }
+        for (int mode = packed ? 1 : 0; mode <= (packed ? 2 : 0); ++mode) {
+            for (int i = 0; i < m * n; ++i) c.data[i] = NAN;
+            if (mode == 2)
+                cob_sgemm_rowmajor_packed_ab(m, n, k, &pa, &pb, c.data, n);
+            else if (mode == 1)
+                cob_sgemm_rowmajor_packed_b(m, n, k, a.data, k, &pb, c.data, n);
+            else
+                cob_sgemm_rowmajor(m, n, k, a.data, k, b.data, n, c.data, n);
+            for (int i = 0; i < m; ++i)
+                for (int j = 0; j < n; ++j)
+                    if (c.data[i * n + j] != values[i % 5][j % 7]) {
+                        fprintf(stderr, "%dx%dx%d left %d packed %d [%d,%d] got %g expected %g\n",
+                                m, n, k, left, mode, i, j, c.data[i * n + j], values[i % 5][j % 7]);
+                        exit(EXIT_FAILURE);
+                    }
+            ++cases;
+        }
+        if (packed) {
+            cob_sgemm_free_packed_a(&orig_a);
+            cob_sgemm_free_packed_b(&orig_b);
+            release(x);
+            release(y);
+        }
         release(a);
         release(b);
         release(c);
-        ++cases;
     }
+}
+
+static void check(int m, int n, int k)
+{
+    check_inputs(m, n, k, 0);
 }
 
 /* Force exact signed packing with a nontrivial last row, last column
@@ -254,6 +301,16 @@ static void *boundaries(void *unused)
     check(37, 2323, 285);
     check(75, 387, 1301);
     check(177, 268, 2371);
+    /* Packed B and AB. Include unaligned C and an odd final term. */
+    for (int r = 0; r < 32; ++r) check_inputs(32 + r, 64 + (r * 7) % 32, 16 + (r * 5) % 32, 1);
+    for (int k = 4095; k <= 4097; ++k) {
+        check_inputs(129, 71, k, 1);
+        check_inputs(63, 18, k, 1);
+    }
+    check_inputs(97, 63, 8193, 1);
+    check_inputs(512, 128, 4608, 1);
+    check_inputs(1024, 192, 2305, 1);
+    check_inputs(128, 1024, 3072, 1);
     return NULL;
 }
 

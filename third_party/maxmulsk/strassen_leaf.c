@@ -1556,6 +1556,7 @@ int cob_sgemm_sme_medium_wide(int m, int n, int k, const float *a, int lda,
 #include "../../src/cob_sme_wide.inc"
 #include "../../src/cob_sme_fixed.inc"
 #include "../../src/cob_sme_gram.inc"
+#include "../../src/cob_sme_reuse.inc"
 
 int cob_sgemm_sme_few_rows(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
                            float *c, int ldc)

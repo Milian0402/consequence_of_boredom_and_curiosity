@@ -229,6 +229,50 @@ static int gram(int biased, int fail)
     return !bad && (fail ? failures > 0 : attempts == (biased ? 3 : 2));
 }
 
+/* An unavailable A panel must leave the packed inputs reusable.
+   Reject the first scratch buffer and then all scratch allocations. */
+static int packed(int fail)
+{
+    enum { m = 37, n = 67, k = 257, stride = n + 6 };
+    float *a = malloc(sizeof(float) * m * k);
+    float *b = malloc(sizeof(float) * n * k);
+    float *c = malloc(sizeof(float) * m * stride);
+    if (!a || !b || !c) exit(EXIT_FAILURE);
+    for (int i = 0; i < m; ++i)
+        for (int p = 0; p < k; ++p) a[i * k + p] = (float)(i % 7 - 3);
+    for (int p = 0; p < k; ++p)
+        for (int j = 0; j < n; ++j) b[p * n + j] = (float)(j % 5 - 2);
+    cob_packed_a_f32 pa = {0};
+    cob_packed_b_f32 pb = {0};
+    if (cob_sgemm_pack_a(&pa, m, k, a, k) || cob_sgemm_pack_b(&pb, k, n, b, n)) exit(EXIT_FAILURE);
+    int ok = 1;
+    for (int both = 0; both <= 1; ++both) {
+        for (int i = 0; i < m * stride; ++i) c[i] = -98765.f;
+        attempts = failures = index_rejections = 0;
+        reject_at = fail;
+        if (both)
+            cob_sgemm_rowmajor_packed_ab(m, n, k, &pa, &pb, c, stride);
+        else
+            cob_sgemm_rowmajor_packed_b(m, n, k, a, k, &pb, c, stride);
+        reject_at = 0;
+        if (both)
+            ok &= !attempts && !index_rejections;
+        else
+            ok &= fail ? (failures != 0) : (attempts == 1 && !failures);
+        for (int i = 0; i < m; ++i) {
+            for (int j = 0; j < n; ++j) ok &= c[i * stride + j] == k * (i % 7 - 3) * (j % 5 - 2);
+            for (int j = n; j < stride; ++j) ok &= c[i * stride + j] == -98765.f;
+        }
+    }
+    printf("Packed B and AB, requested failure %d, %s\n", fail, ok ? "passed" : "failed");
+    cob_sgemm_free_packed_a(&pa);
+    cob_sgemm_free_packed_b(&pb);
+    free(a);
+    free(b);
+    free(c);
+    return ok;
+}
+
 int main(void)
 {
     int sme = 0;
@@ -283,5 +327,8 @@ int main(void)
     ok &= patch(3);
     ok &= patch(REJECT_INDEX);
     ok &= patch(REJECT_ALL);
+    ok &= packed(0);
+    ok &= packed(1);
+    ok &= packed(REJECT_ALL);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

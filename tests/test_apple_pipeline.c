@@ -627,6 +627,79 @@ static int check_windows(int gram)
     return ok;
 }
 
+/* Ask for a prefix of each packed input. Extra rows, columns and
+   input padding carry NaNs. Output padding uses a finite sentinel.
+   Reuse the same descriptors with both interfaces. */
+static int check_reuse(int m, int n, int k, int extra, int padding, int split)
+{
+    const int height = m + extra, width = n + extra;
+    const int lda = k + 3, ldb = width + 2, ldc = n + padding;
+    const size_t na = (size_t)height * lda, nb = (size_t)k * ldb, nc = (size_t)m * ldc;
+    float *a = matrix(na), *b = matrix(nb), *c = matrix(nc);
+    enum { period = 7 };
+    double ref[period][period] = {{0}};
+    for (int p = 0; p < k; ++p) {
+        for (int i = 0; i < m; ++i)
+            a[(size_t)i * lda + p] = split ? 1.f : ((i % period + 5 * p) % 17 - 8) * .0625f;
+        for (int j = 0; j < n; ++j) {
+            /* The exact sum is on the 2^-16 grid throughout. Starting
+               a fresh accumulator for the final 512 terms rounds it. */
+            float tail = p < 512 ? -.5f : p >= k - 512 ? 1.f - 0x1p-16f : 0.f;
+            b[(size_t)p * ldb + j] = split ? tail : ((3 * (j % period) + p) % 13 - 6) * .125f;
+        }
+        for (int i = 0; i < period; ++i)
+            for (int j = 0; j < period; ++j)
+                ref[i][j] += (double)a[(size_t)i * lda + p] * b[(size_t)p * ldb + j];
+    }
+    cob_packed_a_f32 pa = {0};
+    cob_packed_b_f32 pb = {0};
+    if (cob_sgemm_pack_a(&pa, height, k, a, lda) || cob_sgemm_pack_b(&pb, k, width, b, ldb))
+        exit(EXIT_FAILURE);
+    float *left = matrix(pa.bytes / sizeof(float)), *right = matrix(pb.bytes / sizeof(float));
+    memcpy(left, pa.data, pa.bytes);
+    memcpy(right, pb.data, pb.bytes);
+    int ok = 1;
+    for (int both = 0; both <= 1 && ok; ++both) {
+        for (size_t i = 0; i < nc; ++i) c[i] = -98765.f;
+        if (both)
+            cob_sgemm_rowmajor_packed_ab(m, n, k, &pa, &pb, c, ldc);
+        else
+            cob_sgemm_rowmajor_packed_b(m, n, k, a, lda, &pb, c, ldc);
+        ok = intact(a, na) && intact(b, nb) && intact(c, nc) && !memcmp(pa.data, left, pa.bytes) &&
+             !memcmp(pb.data, right, pb.bytes);
+        for (int i = 0; i < m && ok; ++i) {
+            for (int j = 0; j < n; ++j)
+                if (c[(size_t)i * ldc + j] != ref[i % period][j % period]) ok = 0;
+            for (int j = n; j < ldc; ++j)
+                if (c[(size_t)i * ldc + j] != -98765.f) ok = 0;
+        }
+        if (!ok)
+            fprintf(stderr, "Packed %s failed %d x %d x %d prefix %d\n", both ? "AB" : "B", m, n, k,
+                    extra);
+    }
+    if (!extra && pa.mr == 32 && pb.nr == 32) {
+        /* A truncated last panel must never go through a fallback. */
+        for (size_t t = 0; t < nc; ++t) c[t] = -98765.f;
+        --pa.bytes;
+        cob_sgemm_rowmajor_packed_ab(m, n, k, &pa, &pb, c, ldc);
+        ++pa.bytes;
+        --pb.bytes;
+        cob_sgemm_rowmajor_packed_b(m, n, k, a, lda, &pb, c, ldc);
+        cob_sgemm_rowmajor_packed_ab(m, n, k, &pa, &pb, c, ldc);
+        ++pb.bytes;
+        for (size_t t = 0; t < nc; ++t)
+            if (c[t] != -98765.f) ok = 0;
+    }
+    cob_sgemm_free_packed_a(&pa);
+    cob_sgemm_free_packed_b(&pb);
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    free(left - guard);
+    free(right - guard);
+    return ok;
+}
+
 int main(void)
 {
     int sme = 0;
@@ -639,6 +712,13 @@ int main(void)
     const size_t sign_cases = sizeof(widths) / sizeof(*widths);
     for (size_t i = 0; i < sign_cases; ++i)
         if (!check_signs(widths[i])) return EXIT_FAILURE;
+    if (!check_reuse(16, 23, 17, 0, 0, 0) || !check_reuse(31, 32, 33, 5, 1, 0) ||
+        !check_reuse(32, 31, 32, 31, 1, 0) || !check_reuse(37, 124, 150, 6, 7, 0) ||
+        !check_reuse(65, 67, 4095, 17, 7, 0) || !check_reuse(127, 131, 4096, 1, 0, 0) ||
+        !check_reuse(128, 69, 4097, 0, 7, 0) || !check_reuse(129, 99, 4608, 45, 0, 1) ||
+        !check_reuse(513, 128, 4608, 0, 0, 1) || !check_reuse(256, 257, 8193, 0, 0, 0) ||
+        !check_reuse(151, 119, 4099, 12, 17, 0))
+        return EXIT_FAILURE;
     if (!check_lines(2560, 2560, 0) || !check_lines(128, 1536, 1) ||
         !check_lines(128, 65536, 2) || !check_lines(128, 1536, 3) ||
         !check_windows(0) || !check_windows(1))
@@ -859,6 +939,6 @@ int main(void)
         !check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 88 + fixed + sign_cases);
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 110 + fixed + sign_cases);
     return EXIT_SUCCESS;
 }

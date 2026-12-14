@@ -833,8 +833,15 @@ static const char* cob_preferred_route(bench_shape shape, const float* a, const 
     return cob_one_shot_route(shape);
 }
 
+#ifdef COB_BENCH_APPLE_PIPELINE
+extern int cob_apple_reuse_hint(int, int, int, int);
+#endif
+
 static const char* cob_packed_b_route(bench_shape shape)
 {
+#ifdef COB_BENCH_APPLE_PIPELINE
+    if (cob_apple_reuse_hint(shape.m, shape.n, shape.k, 0)) return "packed_sme_panels";
+#endif
     const int m = shape.m;
     const int n = shape.n;
     const int k = shape.k;
@@ -863,7 +870,11 @@ static const char* cob_packed_b_route(bench_shape shape)
 
 static const char* cob_packed_ab_route(bench_shape shape)
 {
+#ifdef COB_BENCH_APPLE_PIPELINE
+    if (cob_apple_reuse_hint(shape.m, shape.n, shape.k, 1)) return "packed_ab_sme_panels";
+#else
     (void)shape;
+#endif
     return is_apple_amx_build() ? "packed_ab_amx" : "packed_ab_fallback";
 }
 
