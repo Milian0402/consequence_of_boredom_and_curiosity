@@ -34,6 +34,18 @@ python3 tools/apple-pairs/first.py run build/first-results --build build/field -
 python3 tools/apple-pairs/first.py score build/first-results
 ```
 
+## Larger signed values
+
+[The unit-range comparison](unit.py) uses the same 35 shapes, four seeds, 16 entries, call order and batch counts as the main ranking. It doubles both input arrays to span [−1, 1), close to the [upstream distribution](https://github.com/UlasSertan/MaxMulSK/blob/7473af234eeaa79061bcc693acca77ad8a4e9c75/common/utils.hpp#L13-L20). This quadruples the exact answer. Branches triggered by input values may change.
+
+For this comparison only, collect timings up to a maximum absolute error of 0.008 so that the time for the very same failing call is visible. Apply the original **0.002** limit to every method, including COB, across all seeds of each shape for the eligible comparison. `speed` counts every measured competitor, including any that missed the limit. `eligible_speed` only counts opponents that passed and is empty on any shape where COB failed. `errors.csv` lists the largest absolute errors before applying either cutoff. A private copy of the runner and scorer performs collection. The primary ranking and its 0.002 cutoff are unchanged.
+
+```sh
+python3 tools/apple-pairs/test_unit.py
+python3 tools/apple-pairs/unit.py build/unit --build build/field --table
+python3 tools/apple-pairs/unit.py build/unit
+```
+
 ## Rounding and allocation failures
 
 A separate [accuracy check](rounding.py) repeats a row and a column over a full product. All outputs have a common reference. Each reference multiplication is exact in binary64 and Python's `math.fsum` sums the terms. The minimum and maximum cover every output element. It tests short sums close to a rounding boundary, inputs with little overlap in their nonzero terms, and alternating bands of different signs and magnitudes. NumPy supplies storage and repeatable FP32 inputs.
@@ -78,6 +90,17 @@ Use the same comparison library as in the outlier tests.
 ```sh
 python3 tools/apple-pairs/correlated.py build/followup --before build/before.dylib > build/correlated.csv
 python3 tools/apple-pairs/dense.py build/followup --before build/before.dylib > build/dense.csv
+```
+
+[Cancellation cases](cancellation.py) insert two related vectors among independently varying vectors. Many of the more difficult dots have strongly correlated signs for part of a row and opposite signs elsewhere. The check compares the inserted dot against `math.fsum` and scans the whole output for nonfinite values. When B equals A transposed, it also compares the reflected dot and the two corresponding diagonal entries. The reference build here has the fixed-point kernel and predates the sign check and transpose shortcut. The allocation test above also exercises both shortcut paths, including failure to allocate space for a packed panel and for the table of signs.
+
+```sh
+mkdir -p build/pre-sign
+git archive 4f331ea | tar -x -C build/pre-sign
+make -C build/pre-sign COB_STRASSEN_SME=ON all
+cc -dynamiclib build/pre-sign/build/gemm.o build/pre-sign/build/strassen_sme_leaf.o -o build/pre-sign.dylib
+VECLIB_MAXIMUM_THREADS=1 python3 tools/apple-pairs/cancellation.py build/followup \
+    --before build/pre-sign.dylib > build/cancellation.csv
 ```
 
 [Compact guard pages](bounds.c) check for reads and writes past an array boundary. Each case is placed once at the beginning and once at the end of writable memory. All operands have compact row strides. The caller runs on a 64 KiB stack.
