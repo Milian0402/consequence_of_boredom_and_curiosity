@@ -1054,6 +1054,10 @@ int main(void)
         {17, 1, 841},        {25, 1, 1088},      {29, 1, 1305},      {31, 1, 1517},
         {33, 1, 773},        {34, 1, 511},       {45, 1, 1333},      {57, 1, 1518},
         {62, 1, 1031},       {63, 1, 1079},      {89, 1, 1523},      {127, 1, 1536},
+        /* Both sides of the prefetch thresholds, with and without
+           row strides that map many loads to the same cache set. */
+        {1279, 1, 2048},    {1280, 1, 2048},    {1638, 1, 1600},     {1639, 1, 1600},
+        {3071, 1, 1024},    {3072, 1, 1024},    {1567, 1, 2039},     {1907, 1, 1665},
         /* An odd count of 64-column groups, and just enough spare tiles
            for the next depth slab with and without a short final row. */
         {1024, 1028, 4095},  {256, 1089, 3071},  {80, 640, 3072},     {80, 704, 2560},

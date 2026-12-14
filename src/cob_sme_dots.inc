@@ -349,12 +349,15 @@ __arm_new("za") __arm_locally_streaming int cob_sgemm_sme_one_column(int m, int 
            partials per result up to K=1088 or 32 up to K=1536.
            The 16-row path has 64, enough for K=2048 without
            inspecting inputs (see tools/apple-pairs/chains.py).
-           Near multiples of 512
-           floats, read more adjacent values and visit fewer rows
-           at once to avoid cache conflicts. */
-        const int large = (size_t)m * count >= (size_t)3 * 1024 * 1024;
+           Near multiples of 512 floats, read more adjacent values
+           and visit fewer rows at once to avoid cache conflicts. */
+        const int conflict = ((unsigned)lda + 31) % 512 < 63;
+        /* Once A uses most of the cache, fetch the next lines while
+           computing this group. Long rows need this a little earlier.
+           The threshold depends on the panel we will read. */
+        const size_t threshold = k <= 1536 ? 3072 : 2560;
+        const int large = (size_t)m * count >= threshold * 1024;
         if (ldc == 1 && k <= 1536 && !large) {
-            const int conflict = ((unsigned)lda + 31) % 512 < 63;
             if (k <= 1088 && !conflict) {
                 for (; m - i >= 64; i += 64)
                     cob_sme_dot_rows(64, count, a + (size_t)i * lda, lda, vector, c + i, 1, 2, 0,
@@ -381,11 +384,15 @@ __arm_new("za") __arm_locally_streaming int cob_sgemm_sme_one_column(int m, int 
                 i = m;
             }
         }
-        if (ldc == 1 && large) {
+        if (ldc == 1 && large && conflict) {
             for (; m - i >= row_tile; i += row_tile)
-                cob_sme_dot_rows(16, count, a + (size_t)i * lda + p, lda, vector, c + i, p == 0, 2,
-                                 256, 4);
-        } else if (ldc == 1 && (lda & 127)) {
+                cob_sme_dot_rows(16, count, a + (size_t)i * lda + p, lda, vector, c + i, p == 0, 4,
+                                 192, 4);
+        } else if (ldc == 1 && large) {
+            for (; m - i >= row_tile; i += row_tile)
+                cob_sme_dot_rows(16, count, a + (size_t)i * lda + p, lda, vector, c + i, p == 0, 1,
+                                 128, 4);
+        } else if (ldc == 1 && (lda & 127) && !conflict) {
             for (; m - i >= row_tile; i += row_tile)
                 cob_sme_dot_rows(16, count, a + (size_t)i * lda + p, lda, vector, c + i, p == 0, 1,
                                  0, 4);
