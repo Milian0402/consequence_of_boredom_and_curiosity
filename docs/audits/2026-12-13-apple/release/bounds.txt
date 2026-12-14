@@ -1,0 +1,33 @@
+Linear FMA, K <= 301, absolute error <= 0.001988738775253296
+Linear FMA with half-sized prefix, 302 <= K <= 408, absolute error <= 0.001978576183319092
+Certified row slabs, absolute error <= 0.001999999978579581
+Row slabs, K <= 512, depth 192, |A| <= 1, absolute error <= 0.0019836723804473877
+Row slabs, K <= 752, depth 128, |A| <= 1, absolute error <= 0.0019913315773010254
+Row slabs, K <= 848, depth 96, |A| <= 1, absolute error <= 0.001945585012435913
+Row slabs, K <= 1184, depth 64, |A| <= 1, absolute error <= 0.001992732286453247
+Row slabs, K <= 768, depth 256, |A| <= 0.5, absolute error <= 0.001976028084754944
+Row slabs, K <= 928, depth 192, |A| <= 0.5, absolute error <= 0.0019658654928207397
+Row slabs, K <= 1408, depth 128, |A| <= 0.5, absolute error <= 0.0019620805978775024
+Row slabs, K <= 1600, depth 96, |A| <= 0.5, absolute error <= 0.00198499858379364
+Row slabs, K <= 2048, depth 64, |A| <= 0.5, absolute error <= 0.0019526481628417969
+Four banks, K <= 832, depth 512, |A| <= 1, absolute error <= 0.001963376998901367
+Four banks, K <= 1408, depth 256, |A| <= 1, absolute error <= 0.0019915103912353516
+Four banks, K <= 1952, depth 128, |A| <= 1, absolute error <= 0.00199127197265625
+Four banks, K <= 3200, depth 128, |A| <= 0.5, absolute error <= 0.001986682415008545
+64 rows, K <= 1088, absolute error <= 0.0017905235290527344
+32 rows, K <= 1536, absolute error <= 0.0019636154174804688
+16 rows, K <= 2048, absolute error <= 0.0016994476318359375
+Direct FP64 dot, K <= 65536, absolute error <= 0.0019536018298822455
+Two to four columns, K <= 3072 (3 x 1024), |B| <= 1, absolute error <= 0.0017566680908203125
+Two to four columns, K <= 3584 (7 x 512), |B| <= 1, absolute error <= 0.0017871856689453125
+Two to four columns, K <= 4096 (2 x 2048), |B| <= 0.5, absolute error <= 0.0017604827880859375
+Two to four columns, K <= 6144 (6 x 1024), |B| <= 0.5, absolute error <= 0.0019702911376953125
+Two to four columns with FP64 sum, K <= 4608 (9 x 512), |B| <= 1, absolute error <= 0.0018749237106590044
+Two to four columns with FP64 sum, K <= 6144 (24 x 256), |B| <= 1, absolute error <= 0.0019378662273084046
+Two to four columns with FP64 sum, K <= 7296 (57 x 128), |B| <= 1, absolute error <= 0.001983642624296067
+Two to four columns with FP64 sum, K <= 9728 (19 x 512), |B| <= 0.5, absolute error <= 0.0019655227763735184
+Two to four columns with FP64 sum, K <= 12544 (49 x 256), |B| <= 0.5, absolute error <= 0.0019731521947647934
+One column, K <= 4096 (4 x 1024), |B| <= 1, absolute error <= 0.0019760131908697076
+One column, K <= 5632 (11 x 512), |B| <= 1, absolute error <= 0.0019016266144262772
+One column, K <= 7936 (31 x 256), |B| <= 1, absolute error <= 0.0019588471551514886
+One column, K <= 8192 (8 x 1024), |B| <= 0.5, absolute error <= 0.0019760131981456652

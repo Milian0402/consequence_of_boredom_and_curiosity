@@ -1,0 +1,18 @@
+{
+  "368b294": {
+    "revision": "368b294bb0f34f65c7745ad75434c03fbe0803d7",
+    "sha256": "0095a787ae05a656e44b8ce58ad8daf699b5c2c5c6ce993d4a5fc7e4fe77124a"
+  },
+  "6617064": {
+    "revision": "6617064da58119882390895bbe41b74d61c7014a",
+    "sha256": "315f32b7c580da00f7995495fb14e874845d5b074593db1ded8e9efddcfa07bc"
+  },
+  "a13b6bb": {
+    "revision": "a13b6bb50545aa37afce30c903b111c7d2b24d71",
+    "sha256": "f6cbc6be338cc0296d6f3b3461827cef62fc86f111e62498eb66b1ca725fb352"
+  },
+  "cob": {
+    "revision": "29b200aaa39eb1d129c4ea12503de474bd0fd086",
+    "sha256": "934b7a008bee986372022797ba47aae059ace4b0c1a132b77ef95b1d63ed56d4"
+  }
+}

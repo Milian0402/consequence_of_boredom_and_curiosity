@@ -1,5 +1,7 @@
 # One-thread FP32 matrix multiplication on Apple M5 Max
 
+**[Numerical checks on `29b200a`](release/accuracy.md)** · The current build passed all 23 suites. [Replay the data or run the tests](release/RUN.md).
+
 **[December 14 follow-up](follow-up.md)** · The newer build led all 90 shapes on all four seeds. This page preserves the initial results and the accuracy issues that prompted the changes.
 
 ## Initial comparison

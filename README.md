@@ -4,7 +4,7 @@ COB multiplies two row-major FP32 matrices on one CPU thread. It computes **C = 
 
 ## How fast is it?
 
-On one thread of an **Apple M5 Max**, COB led **90 of 90 shapes** in each of four warm runs. The starting version led 17 in the same comparison. COB delivered **15.4% higher throughput** on average than the fastest of 14 rival configurations for each shape and **39.0% more** than the starting version.
+On one thread of an **Apple M5 Max**, COB at `6617064` led **90 of 90 shapes** in each of four warm runs. The starting version led 17 in the same comparison. COB delivered **15.4% higher throughput** on average than the fastest of 14 rival configurations for each shape and **39.0% more** than the starting version.
 
 ![COB compared with the fastest rival on each of 90 shapes. Four leads were under one percent.](docs/figures/apple-single-thread-90.svg)
 
@@ -14,7 +14,9 @@ The test times the full call on compact, signed random FP32 matrices, including 
 
 On [481 additional sizes](docs/audits/2026-12-13-apple/follow-up.md#testing-new-dimensions) with no match in the recorded development runs, COB led **427**, up from 345 for the first December build. Each size had two or six external rivals. Most losses came on medium products and those with very few rows.
 
-All timed results met the 0.002 maximum absolute error cutoff against double precision. A [separate stress test](docs/audits/2026-12-13-apple/follow-up.md#accuracy-outside-the-ranking) found larger errors in this build when isolated parts of a long dot product nearly cancel.
+All timed results met the 0.002 absolute error cutoff against double precision. A [separate stress test](docs/audits/2026-12-13-apple/follow-up.md#accuracy-outside-the-ranking) found errors in that build when parts of a long dot product nearly cancel.
+
+**The newer code at `29b200a` passed all 23 [numerical suites](docs/audits/2026-12-13-apple/release/accuracy.md).** They checked every output on 775,332 products and selected entries on another 312,634. The tests also show where FP32 rounding alone can exceed 0.002. [Replay the archived results](docs/audits/2026-12-13-apple/release/RUN.md) with one Python command.
 
 Results vary with the hardware and inputs. In an earlier Linux Neoverse N2 comparison, standalone COB led two of eight tested layouts and COB with sequential OpenBLAS led two more. [Earlier Apple tests](docs/audits/2026-11-25-ranking/earlier/README.md) · [Linux results](docs/audits/2026-11-25-ranking/bf16-components/README.md)
 

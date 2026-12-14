@@ -1,0 +1,36 @@
+2560 x 2560 x 2560, kind 0, requested failure 0, rejected 0 of 2, 0 wrong, max 0
+2560 x 2560 x 2560, kind 1, requested failure 1, rejected 1 of 2, 0 wrong, max 0
+17 x 64 x 511, kind 2, requested failure 0, rejected 0 of 1, 0 wrong, max 7.62939453125e-06
+19 x 129 x 4096, kind 2, requested failure -1, rejected 1 of 1, 0 wrong, max 0
+128 x 511 x 9216, kind 3, requested failure 1, rejected 1 of 1, 0 wrong, max 3.81469726562e-05
+67 x 521 x 16383, kind 5, requested failure 0, rejected 0 of 1, 0 wrong, max 2.71201133728e-06
+65 x 130 x 32769, kind 5, requested failure -1, rejected 1 of 1, 0 wrong, max 9.19848680496e-05
+512 x 1533 x 9216, kind 5, requested failure 1, rejected 1 of 1, 0 wrong, max 3.81469726562e-05
+67 x 521 x 16383, kind 6, requested failure 0, rejected 0 of 1, 0 wrong, max 4.79221343994e-05
+65 x 130 x 32769, kind 6, requested failure -1, rejected 1 of 1, 0 wrong, max 3.11136245728e-05
+512 x 1533 x 9216, kind 6, requested failure -1, rejected 1 of 1, 0 wrong, max 2.3365020752e-05
+512 x 1533 x 9216, kind 9, requested failure -2, rejected 2 of 4, 0 wrong, max 4.41670417786e-05
+37 x 2 x 1279, kind 4, requested failure -1, rejected 1 of 1, 0 wrong, max 0
+37 x 3 x 1279, kind 4, requested failure -1, rejected 1 of 1, 0 wrong, max 0
+37 x 4 x 1279, kind 4, requested failure -1, rejected 1 of 1, 0 wrong, max 0
+7 x 3 x 3071, kind 4, requested failure -1, rejected 1 of 1, 0 wrong, max 0
+7 x 4 x 3071, kind 4, requested failure -1, rejected 1 of 1, 0 wrong, max 0
+131 x 197 x 1281, kind 7, requested failure 0, rejected 0 of 1, 0 wrong, max 0
+131 x 197 x 1281, kind 7, requested failure 1, rejected 1 of 2, 0 wrong, max 0
+131 x 197 x 1281, kind 7, requested failure -1, rejected 2 of 2, 0 wrong, max 0
+131 x 197 x 1281, kind 8, requested failure 0, rejected 0 of 2, 0 wrong, max 3.0517578125e-05
+131 x 197 x 1281, kind 8, requested failure 2, rejected 1 of 2, 0 wrong, max 3.0517578125e-05
+Gram mixed, requested failure 0, rejected 0 of 2, first 1152, 0 wrong
+Gram mixed, requested failure 1, rejected 1 of 2, first 1152, 0 wrong
+Gram mixed, requested failure 2, rejected 1 of 3, first 1152, 0 wrong
+Gram mixed, requested failure -1, rejected 2 of 2, first 1152, 0 wrong
+Gram biased, requested failure 0, rejected 0 of 3, first 1179648, 0 wrong
+Gram biased, requested failure 2, rejected 1 of 3, first 1179648, 0 wrong
+Four partly filled tiles, requested failure 0, rejected 0 indexes and 0 of 5 workspaces, 0 wrong
+Four partly filled tiles, requested failure 3, rejected 0 indexes and 1 of 5 workspaces, 0 wrong
+Four partly filled tiles, requested failure -4, rejected 2 indexes and 0 of 5 workspaces, 0 wrong
+Four partly filled tiles, requested failure -3, rejected 1 indexes and 0 of 1 workspaces, 0 wrong
+Four partly filled tiles, requested failure -1, rejected 1 indexes and 1 of 1 workspaces, 0 wrong
+Packed B and AB, requested failure 0, passed
+Packed B and AB, requested failure 1, passed
+Packed B and AB, requested failure -1, passed

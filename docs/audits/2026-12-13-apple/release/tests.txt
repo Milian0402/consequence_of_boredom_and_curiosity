@@ -1,0 +1,47 @@
+Selected output from the build and test log. Paths are relative to the repository.
+
+Ran 5 tests in 0.035s
+OK
+all GEMM tests passed (667 shapes)
+all GEMM tests passed (667 shapes)
+all GEMM tests passed (667 shapes)
+Apple pipeline passed 1945 cases
+all GEMM tests passed (667 shapes)
+all GEMM tests passed (667 shapes)
+all GEMM tests passed (667 shapes)
+Apple pipeline passed 1945 cases
+all GEMM tests passed (667 shapes)
+all GEMM tests passed (667 shapes)
+all GEMM tests passed (667 shapes)
+10 warnings generated.
+10 warnings generated.
+20 forced native Strassen and guard/alias/fallback cases passed; max full-matrix FP64 error 1.82714502e-05
+20 forced native Strassen and guard/alias/fallback cases passed; max full-matrix FP64 error 1.82714502e-05
+12 production geometry checks; 60 FP64-checked public calls; 121280 FP64 cells; max error 7.9172882e-06
+Uniform fixtures on eligible geometries: 5 used 15 leaves and 3 used the fallback.
+Verified 15 counted base leaves per accepted call, one public entry, forced-allocation fallback, null/stride/alias guards and untouched padding.
+PASS 42 guard cases, 23142 FP64-referenced outputs, complete parent guards and route counters.
+PASS 5 correlation fixtures and 25365 FP64-referenced outputs.
+PASS 11 actual size boundaries, 18 residue classes x 6 fixtures, 108 one-shot calls, 55944 FP64 outputs, max_abs_error=2.72706158e-06. Uniform-input routes {'regular': 5, 'classical': 13}.
+Apple pipeline passed 1945 cases
+all GEMM tests passed (667 shapes)
+Test project build/tests-final-571/release
+1/4 Test #1: cob_apple_pipeline_test ..........   Passed   26.91 sec
+2/4 Test #2: cob_gemm_test ....................   Passed   13.44 sec
+3/4 Test #3: cob_gemm_strassen_test ...........   Passed   16.80 sec
+4/4 Test #4: cob_gemm_strassen_square_test ....   Passed   17.20 sec
+100% tests passed, 0 tests failed out of 4
+Total Test time (real) =  74.37 sec
+Test project build/tests-final-571/debug
+1/4 Test #1: cob_apple_pipeline_test ..........   Passed  570.36 sec
+2/4 Test #2: cob_gemm_test ....................   Passed  107.85 sec
+3/4 Test #3: cob_gemm_strassen_test ...........   Passed   98.92 sec
+4/4 Test #4: cob_gemm_strassen_square_test ....   Passed   90.79 sec
+100% tests passed, 0 tests failed out of 4
+Total Test time (real) = 867.93 sec
+Ran 30 tests in 0.619s
+OK
+Ran 6 tests in 0.039s
+OK
+Apple pipeline passed 1945 cases
+Compact guards passed 14858 products on a 64 KiB caller stack

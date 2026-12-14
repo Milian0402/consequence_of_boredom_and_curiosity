@@ -1,0 +1,1 @@
+Compact guards passed 14858 products on a 64 KiB caller stack
