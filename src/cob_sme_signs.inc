@@ -277,10 +277,43 @@ static int cob_window_worth(size_t m, size_t n, const float *a, size_t lda, cons
     return 0;
 }
 
+/* For up to four columns, compare the keys directly. As in the
+   index below, a zero key never qualifies for confirmation. */
+static int cob_window_few(size_t m, size_t n, const float *a, size_t lda, const float *b,
+                          size_t ldb)
+{
+    if (n == 1 && ldb == 1) {
+        const uint32_t key = cob_window_row(b);
+        if (!key) return 0;
+        for (size_t i = 0; i < m; ++i) {
+            const float *row = a + i * lda;
+            if (cob_window_row(row) == key && cob_window_confirm(row, b, 1)) return 1;
+        }
+        return 0;
+    }
+    uint32_t keys[4] = {0};
+    for (size_t j = 0; j < n; ++j) {
+        float values[16];
+        for (size_t p = 0; p < 16; ++p) values[p] = b[p * ldb + j];
+        keys[j] = cob_window_row(values);
+    }
+    const uint32x4_t targets = vld1q_u32(keys);
+    for (size_t i = 0; i < m; ++i) {
+        const float *row = a + i * lda;
+        const uint32_t key = cob_window_row(row);
+        if (key && vmaxvq_u32(vceqq_u32(vdupq_n_u32(key), targets))) {
+            for (size_t j = 0; j < n; ++j)
+                if (keys[j] == key && cob_window_confirm(row, b + j, ldb)) return 1;
+        }
+    }
+    return 0;
+}
+
 static int cob_sign_extra(int check, cob_sign_index *tab, size_t m, size_t n, const float *a,
                           size_t lda, const float *b, size_t ldb)
 {
     if (check && !cob_window_worth(m, n, a, lda, b, ldb)) return 0;
+    if (!tab) return cob_window_few(m, n, a, lda, b, ldb);
     memset(tab->head, 0, sizeof(tab->head[0]));
     for (size_t i = 0; i < m; ++i) {
         uint32_t line = cob_window_row(a + i * lda);
@@ -325,6 +358,10 @@ static int cob_sign_windows(cob_sign_index *tab, size_t m, size_t n, size_t k, c
 static int cob_sign_pairs(size_t m, size_t n, size_t k, const float *a, size_t lda, const float *b,
                           size_t ldb)
 {
+    /* The small-column path uses only the additional windows. Keep
+       the usual chunk boundaries for taller products. */
+    if (n <= 4 && k >= COB_WINDOW_MIN && m <= COB_SIGN_CHUNK)
+        return cob_sign_windows(NULL, m, n, k, a, lda, b, ldb);
     const size_t start = (k * 3) / 8;
     if (k <= 2560 && !cob_sign_strong(m, n, k, a, lda, b, ldb)) return 0;
     /* Shorter keys are affordable with a small number of rows. A

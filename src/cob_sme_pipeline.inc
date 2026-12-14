@@ -317,9 +317,15 @@ COB_SME_INLINE void cob_sme_last_strip(size_t k, const float *ap, const float *b
                                        float *c, size_t ldc, size_t height, size_t width,
                                        unsigned bands, bool add) __arm_streaming __arm_inout("za")
 {
-    for (size_t p = 0; p < k; p += 4) {
-        const svcount_t live = svwhilelt_c32_u64(0, (k - p) * 16, 4);
-        cob_sme_narrow_step(svld1_f32_x4(live, ap + p * 16), b, ldb, width, p, k, bands);
+    /* Full groups can load all four columns of A and issue all four
+       steps. Only the last one to three depth positions need masks. */
+    const size_t bulk = k / 4 * 4;
+    for (size_t p = 0; p < bulk; p += 4)
+        cob_sme_narrow_step(svld1_f32_x4(svptrue_c32(), ap + p * 16), b + p * ldb, ldb, width, 0,
+                            4, bands);
+    if (bulk < k) {
+        const svcount_t live = svwhilelt_c32_u64(0, (k - bulk) * 16, 4);
+        cob_sme_narrow_step(svld1_f32_x4(live, ap + bulk * 16), b, ldb, width, bulk, k, bands);
     }
     cob_sme_reduce_narrow(c, ldc, height, width, bands == 2, add);
 }

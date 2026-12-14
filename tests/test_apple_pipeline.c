@@ -1072,6 +1072,8 @@ int main(void)
         {511, 171, 769},    {512, 128, 769},    {513, 195, 2051},   {539, 321, 4097},
         {525, 512, 3613},   {1031, 513, 1536},  {1024, 1024, 4099}, {1025, 996, 2191},
         {513, 2304, 2049},  {765, 2369, 4147},  {1536, 2350, 3137}, {2051, 2317, 2059},
+        /* A narrow final stripe and one to three trailing depth terms. */
+        {395, 395, 393},    {463, 463, 462},    {401, 465, 467},
         /* Contiguous and strided dot products, including a partial tile,
            the stack/heap transition and a clipped second depth slab. */
         {17, 2, 63},        {17, 2, 64},        {18, 3, 67},        {19, 4, 126},
