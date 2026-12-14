@@ -214,6 +214,9 @@ static inline uint32x4_t cob_sme_column_repeat(const float *b, size_t ldb, int s
     const float32x4_t y = vabsq_f32(cob_sme_peek(b + ldb, single));
     const float32x4_t z = vabsq_f32(cob_sme_peek(b + 2 * ldb, single));
     const float32x4_t w = vabsq_f32(cob_sme_peek(b + 3 * ldb, single));
+    /* Three distinct magnitudes already rule out a two-value run. */
+    if (!vmaxvq_u32(vorrq_u32(vceqq_f32(x, y), vorrq_u32(vceqq_f32(x, z), vceqq_f32(y, z)))))
+        return vdupq_n_u32(0);
     /* If the first two are equal, one more match suffices. Otherwise
        both remaining magnitudes must occur in the first two. */
     const uint32x4_t same = vceqq_f32(x, y), xz = vceqq_f32(x, z), xw = vceqq_f32(x, w);
@@ -296,12 +299,27 @@ static inline enum cob_sme_run cob_sme_column_groups(const float *b, size_t ldb,
             repeat = vorrq_u32(repeat, cob_sme_column_repeat(col + (k / 2 - 2) * ldb, ldb, single));
 
         uint32x4_t changed = vdupq_n_u32(0), matches = changed;
-        float32x4_t lo = vabsq_f32(cob_sme_peek(col, single)), hi = lo, start = lo;
-        for (size_t p = 1; p < count; ++p) {
+        float32x4_t v0 = vabsq_f32(cob_sme_peek(col, single)),
+                    v1 = vabsq_f32(cob_sme_peek(col + ldb, single)),
+                    v2 = vabsq_f32(cob_sme_peek(col + 2 * ldb, single)),
+                    v3 = vabsq_f32(cob_sme_peek(col + 3 * ldb, single));
+        float32x4_t lo = vminq_f32(vminq_f32(v0, v1), vminq_f32(v2, v3)),
+                    hi = vmaxq_f32(vmaxq_f32(v0, v1), vmaxq_f32(v2, v3)), start = hi;
+        /* At short depths only two outcomes remain possible. A
+           narrow range must hold on the first four values. Three
+           recurrences of their maximum require at least one match
+           in the first two of the remaining four positions. */
+        if (k < COB_SIGN_MIN) {
+            float32x4_t a0 = vabsq_f32(cob_sme_peek(col + 4 * ldb, single)),
+                        b0 = vabsq_f32(cob_sme_peek(col + 5 * ldb, single));
+            uint32x4_t first = vandq_u32(vcgtzq_f32(hi), vcgeq_f32(lo, vmulq_n_f32(hi, ratio)));
+            uint32x4_t second = vorrq_u32(vceqq_f32(a0, hi), vceqq_f32(b0, hi));
+            if (!vmaxvq_u32(vorrq_u32(first, second))) continue;
+        }
+        for (size_t p = 4; p < count; ++p) {
             float32x4_t v = cob_sme_peek(col + p * ldb, single);
-            if (p >= 4) {
-                if (p == 4) start = hi;
-                matches = vsubq_u32(matches, vceqq_f32(start, vabsq_f32(v)));
+            matches = vsubq_u32(matches, vceqq_f32(start, vabsq_f32(v)));
+            if (k >= COB_SIGN_MIN) {
                 /* The top bit records a sign change at a lag of four. */
                 float32x4_t prev = cob_sme_peek(col + (p - 4) * ldb, single);
                 changed = vorrq_u32(
