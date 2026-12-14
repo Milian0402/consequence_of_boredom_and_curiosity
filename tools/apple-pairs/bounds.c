@@ -206,6 +206,25 @@ static void *boundaries(void *unused)
         }
     for (int m = 1; m <= 16; ++m)
         for (int n = 63; n <= 257; n += 32) check(m, n, 513 + (m * 347 + n) % 1537);
+    /* Unrolled, overlapping loads at the last input element. */
+    for (int k = 1; k <= 128; ++k) check(129 + k % 8, 1, k);
+    for (int n = 2; n <= 16; ++n)
+        for (int k = 1; k <= 32; ++k) check(65 + (11 * n + 7 * k) % 512, n, k);
+    /* Last partial group after an even or odd number of ZA tiles. */
+    for (int i = 0; i < 32; ++i)
+        for (int n = 2; n <= 4; ++n) {
+            check(32 + i, n, 33 + (17 * i + n) % 64);
+            check(64 + i, n, 129 + (17 * i + n) % 320);
+            check(96 + i, n, 1088 - i);
+        }
+    for (int i = 5; i <= 16; ++i) {
+        check(i, 1023 + i % 3, 3543 + i);
+        check(i, 2047 + i % 3, 1633 + i);
+    }
+    for (int groups = 1; groups <= 16; ++groups) {
+        check(1, groups * 64 - 1, 511);
+        check(1, 1024 + groups * 64 - 3, 601);
+    }
     /* Exercise every short final strip and both sides of the dot
        panel and full accumulator boundaries. */
     for (int n = 33; n <= 64; ++n)

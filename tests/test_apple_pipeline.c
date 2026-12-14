@@ -23,7 +23,7 @@ extern int cob_sme_column_signs(const float *, size_t, size_t, uint64_t *);
 extern int cob_sme_window_signs(const float *, size_t, size_t, uint32_t *);
 
 enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC, NEAR_ONE, SEPARATE, SWAPPED, BANDS,
-               SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN, BIASED, HALFWAY };
+               SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN, BIASED, HALFWAY, LATE };
 
 enum { rows = 17, cols = 19, guard = 29 };
 
@@ -74,6 +74,9 @@ static float operand(enum fixture kind, int index, int p, int k, int right)
         while (scale <= p) scale *= 2;
         return right ? 1.f - scale * 0x1p-25f : 1.f;
     }
+    case LATE:
+        if (!right) return p < 8 ? 0.f : 1.f - (p & 3) * 0x1p-10f;
+        return index == 0 ? 1.f - 0x1p-16f : (float)(p < 32);
     case COLUMN:
         if (!right) return 1.f;
         return index == 0 ? 1.f - 0x1p-17f : 0.f;
@@ -122,7 +125,8 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
             a[(size_t)i * lda + p] = operand(kind, i % rows, p, k, 0);
     for (int p = 0; p < k; ++p)
         for (int j = 0; j < n; ++j)
-            b[(size_t)p * ldb + j] = operand(kind, kind == COLUMN ? j : j % cols, p, k, 1);
+            b[(size_t)p * ldb + j] = operand(kind, kind == COLUMN || kind == LATE ? j : j % cols,
+                                             p, k, 1);
     memcpy(a0, a, na * sizeof(*a));
     memcpy(b0, b, nb * sizeof(*b));
     for (int i = 0; i < rows && i < m; ++i)
@@ -146,9 +150,10 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
             for (int j = 0; j < n && ok; ++j) {
                 float actual = c[(size_t)i * ldc + j];
                 double expected = kind == COLUMN && j > 0 ? 0. : ref[i % rows][j % cols];
+                if (kind == LATE && j > 0) expected = ref[i % rows][1];
                 int approximate = kind == PERIODIC || kind == NEAR_ONE || kind == BANDS ||
                                   kind == PULSES || kind == SIGNED_PULSES || kind == BIASED ||
-                                  kind == HALFWAY;
+                                  kind == HALFWAY || kind == LATE;
                 if (approximate ? !(fabs(actual - expected) <= .002) : actual != (float)expected) {
                     fprintf(stderr, "at (%d,%d) got %g, expected %g\n", i, j, actual, expected);
                     ok = 0;
@@ -700,6 +705,60 @@ static int check_reuse(int m, int n, int k, int extra, int padding, int split)
     return ok;
 }
 
+/* The last vector overlaps the previous one. Multiplying a repeated
+   infinity by a masked zero would turn a valid infinite dot into NaN. */
+static int check_overlap(int k, int stride)
+{
+    float a[9 * 7], b[2 * 7], c[9 * 2];
+    for (int i = 0; i < 9; ++i) {
+        for (int j = 0; j < k; ++j) a[i * k + j] = j == 3 ? INFINITY : 1.f;
+        c[i * stride] = 0.f;
+        if (stride == 2) c[i * stride + 1] = -1.f;
+    }
+    for (int j = 0; j < k; ++j) {
+        b[j * stride] = 1.f;
+        if (stride == 2) b[j * stride + 1] = NAN;
+    }
+    cob_sgemm_rowmajor(9, 1, k, a, k, b, stride, c, stride);
+    for (int i = 0; i < 9; ++i)
+        if (c[i * stride] != INFINITY || (stride == 2 && c[i * stride + 1] != -1.f)) {
+            fprintf(stderr, "overlap at K=%d, stride=%d, row=%d\n", k, stride, i);
+            return 0;
+        }
+    return 1;
+}
+
+/* Increments just below a rounding boundary can reinforce the same
+   error for an entire group, even when the two banks alternate. */
+static int check_banks(int m, int n)
+{
+    enum { k = 512 };
+    float a[5 * k];
+    float *b = malloc((size_t)k * n * sizeof(float)), *c = malloc((size_t)m * n * sizeof(float));
+    if (!b || !c) {
+        free(b);
+        free(c);
+        return 0;
+    }
+    double target = 0.;
+    for (int p = 0; p < k; p++) {
+        const int t = (n <= 512 ? p / 2 : p % 256) + 1;
+        int scale = 1;
+        while (32 * scale <= 15 * t) scale *= 2;
+        for (int i = 0; i < m; ++i) a[i * k + p] = 1.f - ((p & 7) + 1) * 0x1p-7f;
+        const float initial = m > 1 && p >= 256 ? -63.f / 64.f : 1.f;
+        b[p * n] = initial - (t <= 2 ? 0.f : scale * 0x1p-24f);
+        for (int j = 1; j < n; ++j) b[p * n + j] = ((p / 32) & 1 ? -1.f : 1.f) * (p + 1) / k;
+        target += (double)a[p] * b[p * n];
+    }
+    cob_sgemm_rowmajor(m, n, k, a, k, b, n, c, n);
+    const int ok = fabs(c[0] - target) <= .002;
+    if (!ok) fprintf(stderr, "%dx%d rows, got %.10f, expected %.10f\n", m, n, c[0], target);
+    free(b);
+    free(c);
+    return ok;
+}
+
 int main(void)
 {
     int sme = 0;
@@ -708,6 +767,15 @@ int main(void)
         puts("Skipping Apple pipeline tests on a CPU without SME2.1");
         return EXIT_SUCCESS;
     }
+    if (!check_banks(1, 512) || !check_banks(1, 513) || !check_banks(5, 6145))
+        return EXIT_FAILURE;
+    const int boundaries[] = {1087, 1088, 1089, 1920, 2047, 2048, 2049};
+    const size_t reductions = sizeof(boundaries) / sizeof(*boundaries);
+    for (size_t t = 0; t < reductions; ++t)
+        for (int n = 2; n <= 4; ++n)
+            if (!check(33 + (int)t, n, boundaries[t], 0, HALFWAY)) return EXIT_FAILURE;
+    for (int k = 5; k <= 7; ++k)
+        if (!check_overlap(k, 1) || !check_overlap(k, 2)) return EXIT_FAILURE;
     const size_t widths[] = {1, 7, 15, 16, 17, 127, 513, 1023, 1024};
     const size_t sign_cases = sizeof(widths) / sizeof(*widths);
     for (size_t i = 0; i < sign_cases; ++i)
@@ -756,7 +824,27 @@ int main(void)
         if (!check_outlier(48, 1536, 0, 0, 5, pad) ||
             !check_outlier(1024, 2048, 0, 0, 6, pad))
             return EXIT_FAILURE;
+    /* Crossing 512 columns leaves no second set of accumulators for
+       the odd terms. A single 512-term chain loses more than 0.002. */
+    if (!check(1, 512, 512, 0, LATE) || !check(1, 513, 512, 0, LATE) ||
+        !check(1, 1024, 512, 1, LATE) || !check(1, 1025, 512, 0, LATE))
+        return EXIT_FAILURE;
     const int cases[][3] = {
+        /* Long strips of shallow products, with and without padding. */
+        {147, 1, 1},        {127, 1, 2},        {252, 1, 3},        {93, 1, 7},
+        {89, 1, 36},        {513, 1, 61},       {2049, 1, 64},      {4095, 1, 127},
+        {65536, 2, 5},      {65537, 3, 5},      {153, 4, 9},        {255, 7, 11},
+        {1027, 6, 12},      {1543, 9, 13},      {413, 11, 16},      {619, 12, 8},
+        {132, 15, 7},       {511, 16, 5},       {103, 2, 29},       {257, 3, 31},
+        {733, 4, 32},       {121, 5, 17},       {219, 6, 23},       {333, 8, 24},
+        /* A partial group of four rows can fall in either half of ZA. */
+        {22, 2, 33},        {47, 2, 64},        {65, 2, 101},       {95, 2, 139},
+        {147, 3, 64},       {131, 3, 191},      {99, 3, 229},       {377, 3, 312},
+        {51, 4, 67},        {85, 4, 87},        {121, 4, 192},       {527, 4, 321},
+        {113, 2, 1087},     {573, 3, 1088},     {215, 4, 1088},     {217, 4, 1089},
+        /* Live and next panels cross page and cache boundaries. */
+        {5, 1023, 3584},    {6, 1024, 4097},    {7, 2048, 1887},    {8, 192, 16433},
+        {9, 2031, 1795},    {11, 4177, 1123},   {13, 4096, 1249},   {16, 1537, 2399},
         {8, 8, 4},         {8, 8, 64},        {8, 16, 24},       {8, 32, 16},
         {16, 8, 32},       {16, 16, 12},      {16, 16, 17},      {16, 16, 20},
         {24, 8, 20},       {24, 16, 8},       {32, 32, 4},       {32, 32, 8},
@@ -939,6 +1027,7 @@ int main(void)
         !check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 110 + fixed + sign_cases);
+    printf("Apple pipeline passed %zu cases\n",
+           count * 2 + 123 + fixed + sign_cases + 3 * reductions);
     return EXIT_SUCCESS;
 }

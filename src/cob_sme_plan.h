@@ -34,11 +34,12 @@ enum cob_sme_plan {
    sum directly. At and above it the caller checks the input first. */
 enum { COB_SME_COLUMN_SCAN = 2049, COB_SME_DOT_SCAN = 302 };
 
-/* One group of 64 partial sums per output. Deinterleaving B
+/* A group of 16 or 64 partial sums per output. Deinterleaving B
    and writing the result in row order both require compact strides. */
 static inline int cob_sme_column_dots(int m, int n, int k, int ldb, int ldc)
 {
-    return m >= 17 && n >= 2 && n <= 4 && ldb == n && ldc == n && k >= (n == 4 ? 384 : 192);
+    return m >= 17 && n >= 2 && n <= 4 && ldb == n && ldc == n &&
+           (k >= 192 || (k >= 33 && (m >= 32 || n == 2)));
 }
 
 /* A tall product can reuse the same B slab across hundreds of tiles.

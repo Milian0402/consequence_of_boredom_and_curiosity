@@ -127,12 +127,15 @@ static inline int cob_sme_row_repeat(const float *row)
 }
 
 /* A gradual drift can round like a run of identical terms without
-   repeating any bit pattern. Also test every other magnitude, in
-   case the intervening terms are uncorrelated or zero. */
+   repeating any bit pattern. Allow a 1/16 spread across eight terms.
+   A much tighter match on every other value is enough when intervening
+   terms are unrelated or zero. */
 static inline int cob_sme_row_plateau(const float *row)
 {
     float32x4_t a = vabsq_f32(vld1q_f32(row)), b = vabsq_f32(vld1q_f32(row + 4));
     float32x4_t low = vminq_f32(a, b), high = vmaxq_f32(a, b);
+    const float top8 = vmaxvq_f32(high);
+    if (top8 > 0.f && vminvq_f32(low) >= top8 * .9375f) return 1;
     float32x2_t mi = vmin_f32(vget_low_f32(low), vget_high_f32(low));
     float32x2_t ma = vmax_f32(vget_low_f32(high), vget_high_f32(high));
     uint32x2_t match = vand_u32(vcgtz_f32(ma), vcge_f32(mi, vmul_n_f32(ma, .9995f)));
@@ -155,12 +158,11 @@ static enum cob_sme_run cob_sme_row_run(const float *a, size_t lda, size_t m, si
         const float *row = a + i * lda;
         if (cob_sme_row_repeat(row + 1) || cob_sme_row_repeat(row + k - 5))
             return COB_RUN_LOW_VARIATION;
-        /* A long plateau can start after the first few terms and
-           cancel against a second one before the end. First eliminate four-tuples that cannot be
-           repeats or plateaus. Two distinct magnitudes force a match
-           at lag one or two. A .9995 ratio at either parity spans less
-           than 16384 positive binary32 encodings, even across a power
-           of two. Confirm every possible hit with the original tests. */
+        /* First test four magnitudes. Two distinct values force a
+           match at lag one or two. In positive FP32 encodings a
+           .9995 ratio at either parity spans at most 16384 steps.
+           A .9375 ratio across all terms spans at most 2^20 steps
+           on both parities, including across a power of two. */
         uint32x4_t maybe = vdupq_n_u32(0);
         for (size_t p = COB_PROBE_START; p + 8 <= k; p += COB_PROBE_STEP) {
             const float32x4_t v = vabsq_f32(vld1q_f32(row + p));
@@ -168,7 +170,9 @@ static enum cob_sme_run cob_sme_row_run(const float *a, size_t lda, size_t m, si
             const uint32x4_t neighbor = vceqq_u32(x, vextq_u32(x, x, 1));
             const uint32x4_t alternate = vabdq_u32(x, vextq_u32(x, x, 2));
             const uint32x4_t close = vcltq_u32(alternate, vdupq_n_u32(16384));
-            maybe = vorrq_u32(maybe, vorrq_u32(close, neighbor));
+            const uint32x4_t both = vmaxq_u32(alternate, vextq_u32(alternate, alternate, 1));
+            const uint32x4_t narrow = vcleq_u32(both, vdupq_n_u32(1u << 20));
+            maybe = vorrq_u32(maybe, vorrq_u32(vorrq_u32(close, narrow), neighbor));
         }
         if (vmaxvq_u32(maybe)) {
             for (size_t p = COB_PROBE_START; p + 8 <= k; p += COB_PROBE_STEP)
@@ -259,7 +263,10 @@ static inline uint32x4_t cob_sme_column_plateau(const float *col, size_t ldb, in
         y = vminq_f32(y, d);
         b = vmaxq_f32(b, d);
     }
-    return vorrq_u32(run,
+    const float32x4_t top8 = vmaxq_f32(a, b);
+    const uint32x4_t narrow =
+        vandq_u32(vcgtzq_f32(top8), vcgeq_f32(vminq_f32(x, y), vmulq_n_f32(top8, .9375f)));
+    return vorrq_u32(vorrq_u32(run, narrow),
                      vorrq_u32(vandq_u32(vcgtzq_f32(a), vcgeq_f32(x, vmulq_n_f32(a, .9995f))),
                                vandq_u32(vcgtzq_f32(b), vcgeq_f32(y, vmulq_n_f32(b, .9995f)))));
 }
@@ -286,8 +293,10 @@ static inline enum cob_sme_run cob_sme_column_groups(const float *b, size_t ldb,
             uint32x4_t x = ABS_AT(0), y = ABS_AT(1), z = ABS_AT(2), w = ABS_AT(3);
 #undef ABS_AT
             uint32x4_t same = vorrq_u32(vceqq_u32(x, y), vceqq_u32(x, w));
-            uint32x4_t diff = vminq_u32(vabdq_u32(x, z), vabdq_u32(y, w));
-            maybe = vorrq_u32(maybe, vorrq_u32(same, vcltq_u32(diff, vdupq_n_u32(16384))));
+            const uint32x4_t even = vabdq_u32(x, z), odd = vabdq_u32(y, w);
+            const uint32x4_t close = vcltq_u32(vminq_u32(even, odd), vdupq_n_u32(16384));
+            const uint32x4_t narrow = vcleq_u32(vmaxq_u32(even, odd), vdupq_n_u32(1u << 20));
+            maybe = vorrq_u32(maybe, vorrq_u32(same, vorrq_u32(close, narrow)));
         }
         if (vmaxvq_u32(maybe)) {
             for (size_t p = COB_PROBE_START; p + 8 <= k; p += COB_PROBE_STEP)

@@ -110,10 +110,13 @@ COB_SME_INLINE void cob_sme_four_rows(const float *a, size_t lda, svcount_t live
     const svfloat32x4_t x3 = svcreate4_f32(x28, x29, x30, x31);
 #define COB_DOT_COLUMN(j)                                                                          \
     do {                                                                                           \
-        svmla_single_za32_f32_vg1x4(base + 4 * (j), x0, svget4_f32(y##j, 0));                      \
-        svmla_single_za32_f32_vg1x4(base + 4 * (j) + (1 & (tiles - 1)), x1, svget4_f32(y##j, 1));  \
-        svmla_single_za32_f32_vg1x4(base + 4 * (j) + (2 & (tiles - 1)), x2, svget4_f32(y##j, 2));  \
-        svmla_single_za32_f32_vg1x4(base + 4 * (j) + (3 & (tiles - 1)), x3, svget4_f32(y##j, 3));  \
+        svmla_single_za32_f32_vg1x4(base + tiles * (j), x0, svget4_f32(y##j, 0));                  \
+        svmla_single_za32_f32_vg1x4(base + tiles * (j) + (1 & (tiles - 1)), x1,                    \
+                                    svget4_f32(y##j, 1));                                          \
+        svmla_single_za32_f32_vg1x4(base + tiles * (j) + (2 & (tiles - 1)), x2,                    \
+                                    svget4_f32(y##j, 2));                                          \
+        svmla_single_za32_f32_vg1x4(base + tiles * (j) + (3 & (tiles - 1)), x3,                    \
+                                    svget4_f32(y##j, 3));                                          \
     } while (0)
     COB_DOT_COLUMN(0);
     if (cols > 1) COB_DOT_COLUMN(1);
@@ -131,29 +134,17 @@ COB_SME_INLINE svfloat32_t cob_sme_row_order(svfloat32_t out) __arm_streaming
 }
 
 /* The four tiles hold different terms of the same sixteen outputs.
-   Read the first tile completely before using it as the accumulator. */
+   Fold each tile independently before combining pairs of tiles. */
 COB_SME_INLINE void cob_sme_finish_group(int cols, float *c,
                                          int first) __arm_streaming __arm_inout("za")
 {
-    const svfloat32x4_t a = svread_ver_za32_f32_vg4(0, 0);
-    const svfloat32x4_t b = svread_ver_za32_f32_vg4(0, 4);
-    const svfloat32x4_t d = svread_ver_za32_f32_vg4(0, 8);
-    const svfloat32x4_t e = svread_ver_za32_f32_vg4(0, 12);
-    svwrite_za32_f32_vg1x4(0, a);
-    svadd_za32_f32_vg1x4(0, b);
-    svadd_za32_f32_vg1x4(0, d);
-    svadd_za32_f32_vg1x4(0, e);
-#define COB_ACCUMULATE(t)                                                                          \
-    do {                                                                                           \
-        svadd_za32_f32_vg1x4(0, svread_ver_za32_f32_vg4(t, 0));                                    \
-        svadd_za32_f32_vg1x4(0, svread_ver_za32_f32_vg4(t, 4));                                    \
-        svadd_za32_f32_vg1x4(0, svread_ver_za32_f32_vg4(t, 8));                                    \
-        svadd_za32_f32_vg1x4(0, svread_ver_za32_f32_vg4(t, 12));                                   \
-    } while (0)
-    COB_ACCUMULATE(1);
-    COB_ACCUMULATE(2);
-    COB_ACCUMULATE(3);
-#undef COB_ACCUMULATE
+    COB_FOLD_COLUMNS(0);
+    COB_FOLD_COLUMNS(1);
+    COB_FOLD_COLUMNS(2);
+    COB_FOLD_COLUMNS(3);
+    svadd_za32_f32_vg1x4(0, svread_za32_f32_vg1x4(1));
+    svadd_za32_f32_vg1x4(2, svread_za32_f32_vg1x4(3));
+    svadd_za32_f32_vg1x4(0, svread_za32_f32_vg1x4(2));
     const svbool_t live = svwhilelt_b32_s32(0, cols == 3 ? 12 : 16);
     svfloat32_t out = cob_sme_add4(svread_za32_f32_vg1x4(0));
     if (cols == 3) {
@@ -234,6 +225,48 @@ COB_SME_INLINE void cob_sme_dot_rows(int rows, size_t k, const float *a, size_t 
         const int row = 16 * (t / tiles);
         if (row < rows) svst1_f32(svwhilelt_b32_s32(row, rows), c + row, z);
     }
+}
+
+/* One set of 16 lanes per output. Each of four ZA tiles holds
+   one output column for sixteen rows. With two columns, the remaining
+   tiles can serve the next sixteen rows in the same pass over B. */
+COB_SME_INLINE void cob_sme_strip_dots(size_t rows, int cols, size_t depth, const float *a,
+                                       size_t lda, const float *b, size_t pitch,
+                                       float *c) __arm_streaming __arm_inout("za")
+{
+    svzero_za();
+#pragma clang loop unroll(disable)
+    for (size_t p = 0; p < depth; p += 64) {
+        const svcount_t live = svwhilelt_c32_u64(p, depth, 4);
+        const svfloat32x4_t y0 = svld1_f32_x4(live, b + p);
+        const svfloat32x4_t y1 = svld1_f32_x4(live, b + pitch + p);
+        const svfloat32x4_t y2 = cols >= 3 ? svld1_f32_x4(live, b + 2 * pitch + p) : y0;
+        const svfloat32x4_t y3 = cols == 4 ? svld1_f32_x4(live, b + 3 * pitch + p) : y0;
+#pragma clang loop unroll_count(1)
+        for (size_t i = 0; 4 * i < rows; i++) {
+            const int base = 4 * (i % 4) + 2 * (i / 4);
+            cob_sme_four_rows(a + 4 * i * lda + p, lda, live, base, cols, y0, y1, y2, y3, 0,
+                              depth - p, 1, rows - 4 * i);
+        }
+    }
+    COB_FOLD_COLUMNS(0);
+    COB_FOLD_COLUMNS(1);
+    if (cols >= 3 || rows > 16) COB_FOLD_COLUMNS(2);
+    if (cols == 4 || rows > 16) COB_FOLD_COLUMNS(3);
+#define COB_COLUMN(T) cob_sme_row_order(cob_sme_add4(svread_za32_f32_vg1x4(T)))
+    const svbool_t live = svwhilelt_b32_u64(0, rows);
+    if (cols == 2) {
+        svst2_f32(live, c, svcreate2_f32(COB_COLUMN(0), COB_COLUMN(1)));
+        if (rows > 16)
+            svst2_f32(svwhilelt_b32_u64(16, rows), c + 32,
+                      svcreate2_f32(COB_COLUMN(2), COB_COLUMN(3)));
+    } else if (cols == 3) {
+        svst3_f32(live, c, svcreate3_f32(COB_COLUMN(0), COB_COLUMN(1), COB_COLUMN(2)));
+    } else {
+        svst4_f32(live, c,
+                  svcreate4_f32(COB_COLUMN(0), COB_COLUMN(1), COB_COLUMN(2), COB_COLUMN(3)));
+    }
+#undef COB_COLUMN
 }
 
 #undef COB_FOLD_COLUMNS
@@ -437,6 +470,17 @@ COB_SME_INLINE void cob_sme_multi_columns(int m, int cols, int k, const float *a
                 svst1_f32(live, out + 3 * kc, svget4_f32(v, 3));
             }
         }
+        /* For short sums a single group of sixteen lanes is enough.
+           Use the original four-group kernel on a large stream of A. */
+        if (k == depth && k <= 1088 && (k < 512 || (size_t)m * k < 3 * 1024 * 1024)) {
+            const size_t height = cols == 2 ? 32 : 16;
+            size_t i = 0;
+            for (; i + height <= (size_t)m; i += height)
+                cob_sme_strip_dots(height, cols, k, a + i * lda, lda, pack, kc, c + i * cols);
+            if (i < (size_t)m)
+                cob_sme_strip_dots(m - i, cols, k, a + i * lda, lda, pack, kc, c + i * cols);
+            return;
+        }
         int i = 0;
         for (; m - i >= tile; i += tile)
             cob_sme_few_tile(cols, depth, a + (size_t)i * lda + t, lda, pack, kc,
@@ -463,8 +507,9 @@ __arm_new("za") __arm_locally_streaming static int cob_sme_dot_panel(int m, int 
     return 1;
 }
 
-static int cob_sme_few_columns(int m, int n, int k, const float *a, int lda, const float *b,
-                               float *c, int max_depth)
+__attribute__((visibility("hidden"))) int cob_sme_few_columns(int m, int n, int k, const float *a,
+                                                              int lda, const float *b, float *c,
+                                                              int max_depth)
 {
     /* The ordinary case can use 4096 terms because each chain sums
        only one term in 64. Keep the smaller depths selected by the input check. */

@@ -473,7 +473,7 @@ COB_SME_INLINE size_t cob_sme_bottom(size_t m, size_t n, size_t depth, const flo
     const float *edge = left + m * lda;
     float *out = c + m * ldc;
     if (extra == 1)
-        cob_sme_vector_rows(1, (int)n, (int)depth, edge, lda, right, ldb, out, ldc);
+        cob_sme_vector_row((int)n, (int)depth, edge, lda, right, ldb, out, ldc);
     else if (extra == 2)
         cob_sme_vector_rows(2, (int)n, (int)depth, edge, lda, right, ldb, out, ldc);
     else

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Roundoff budgets for a linear FMA chain and short one-column tiles.
+"""Roundoff budgets for a linear FMA chain and short dot-product tiles.
 
 Assume finite binary32 inputs of magnitude <= 1, round-to-nearest
 and one FMA per term. A masked lane is an extra zero term. This is
@@ -18,7 +18,13 @@ def error(terms):
 
 
 def bound(rows, depth):
-    """Sum absolute local errors as each rounded value is consumed once."""
+    """Sum absolute local errors as each rounded value is consumed once.
+
+    Rows refers to the equivalent single-column layout. A 16-lane
+    dot for two to four columns has the 64-row budget. The 64-lane
+    version folds each of four tiles before combining them in pairs,
+    so the 16-row budget applies, including on an incomplete group.
+    """
     if rows not in (16, 32, 64):
         raise ValueError("the dot paths use 16, 32 or 64 rows")
     tiles = 64 // rows

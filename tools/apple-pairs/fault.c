@@ -299,8 +299,8 @@ int main(void)
        first partial product, then reject the next panel. */
     ok &= product(512, 1533, 9216, LONG_PERIOD, REJECT_ALL);
     ok &= product(512, 1533, 9216, SHIFTED, REJECT_FIRST_AND_FOURTH);
-    /* A failed deinterleave buffer must fall back to the strided
-       narrow kernel. All these dots are exactly representable. */
+    /* If the deinterleave buffer fails, keep the short-dot accuracy
+       bound with a stack-only wide sum. These dots are exact. */
     for (int n = 2; n <= 4; ++n) ok &= product(37, n, 1279, DOTS, REJECT_ALL);
     /* The checked integer product must reject before updating C.
        Exercise the wide fallback with and without its workspace. */
