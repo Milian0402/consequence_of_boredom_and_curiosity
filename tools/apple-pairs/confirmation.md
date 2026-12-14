@@ -1,6 +1,6 @@
 # Follow-up speed checks
 
-Two comparisons use the [balanced timing harness](../apple-rank/README.md) and its original error and CPU checks. Build the [primary field](../apple-rank/README.md) in `build/before` at `6617064` and in `build/after` at the new revision. Both use the same toolchain. Each run needs a fresh result directory. Pass only the directory name to replay saved results.
+These comparisons use the [balanced timing harness](../apple-rank/README.md) and its original error and CPU checks. Build the [primary field](../apple-rank/README.md) in `build/before` at `6617064` and in `build/after` at the new revision. Both use the same toolchain. Each run needs a fresh result directory. Pass only the directory name to replay saved results.
 
 ## Sizes drawn after freezing the code
 
@@ -18,6 +18,22 @@ These targets follow the original minimum of one and cap of 65,536 full products
 ```sh
 python3 tools/apple-pairs/fresh.py build/fresh --build build/after --previous build/before --table
 python3 tools/apple-pairs/fresh.py build/fresh
+```
+
+## Narrow and wide outputs
+
+Use a separate draw for the shapes affected by the later dot kernels and the direct reads of B. These 256 cases have four rivals, selected in advance. They are MaxMulSK, OpenBLAS, Apple Accelerate SGEMM and vDSP. Use the same revisions, four seeds and paired scoring as above with six entries per round. Keep these numbers separate from the 128 sizes with 14 rivals.
+
+| Panel | 64 shapes per panel | Multiply-adds per batch |
+| --- | --- | ---: |
+| column | N = 1, K from 2049 to 8192, half with 1 to 16 rows and half with 17 to 512 | 8 million |
+| narrow | N from 2 to 4, K from 128 to 8192, half with 1 to 16 rows and half with 17 to 128 | 8 million |
+| long_dots | All 1 to 4 rows by 1 to 4 columns. One K in each interval ending at 12544, 16384, 32768 and 65536, starting at 8193 | 4 million |
+| wide | M from 17 to 256 and K from 193 to 768. Half use 512, 1024, 1536 or 2048 columns and half vary those widths by 1 to 63 | 800 million |
+
+```sh
+python3 tools/apple-pairs/fresh.py build/focus --focus --build build/after --previous build/before --table
+python3 tools/apple-pairs/fresh.py build/focus --focus
 ```
 
 ## Reusing packed inputs

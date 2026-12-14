@@ -33,6 +33,32 @@ class RevisionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             fresh.draws("slim", "shortsha")
 
+    def test_focus_draws(self):
+        version = "ca" * 20
+        seen = set()
+        for name in fresh.FOCUS:
+            draws = fresh.draws(name, version)
+            self.assertEqual(len(draws), 64)
+            self.assertEqual(draws, fresh.draws(name, version))
+            self.assertNotEqual(draws, fresh.draws(name, "f" * 40))
+            for line in draws:
+                label, *case = line.split()
+                m, n, k = map(int, case)
+                if name == "long_dots":
+                    self.assertTrue(1 <= m <= 4 and 1 <= n <= 4 and 8193 <= k <= 65536)
+                    self.assertLessEqual(k, int(label[2:]))
+                elif name == "column":
+                    self.assertTrue(1 <= m <= 512 and n == 1 and 2049 <= k <= 8192)
+                elif name == "narrow":
+                    self.assertTrue(1 <= m <= 128 and 2 <= n <= 4 and 128 <= k <= 8192)
+                else:
+                    self.assertTrue(17 <= m <= 256 and 449 <= n <= 2111 and 193 <= k <= 768)
+                    self.assertEqual(n % 512 == 0, label == "aligned")
+                seen.add((m, n, k))
+        self.assertEqual(len(seen), 256)
+        with self.assertRaisesRegex(ValueError, "panel"):
+            fresh.run(None, None, None, "long_dots", False)
+
     def test_revision_and_source_check(self):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)

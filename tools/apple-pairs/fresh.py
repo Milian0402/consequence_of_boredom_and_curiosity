@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draw new sizes from a frozen revision and compare with the full primary field."""
+"""Draw new sizes from a frozen revision for two independent comparisons."""
 import argparse
 import json
 from pathlib import Path
@@ -15,6 +15,8 @@ PREVIOUS = "6617064da58119882390895bbe41b74d61c7014a"
 SEEDS = (13271, 28468, 35101, 47860)
 WORK = dict(boundary=1_000_000_000, rectangles=1_000_000_000,
             slim=64_000_000, short=64_000_000)
+FOCUS = dict(column=8_000_000, narrow=8_000_000, long_dots=4_000_000, wide=800_000_000)
+SELECTED = {name: RIVALS[name] for name in ("maxmul", "openblas", "apple", "vdsp")}
 
 
 def draws(name, revision):
@@ -23,7 +25,7 @@ def draws(name, revision):
     draw = pick(name, "sgemm-sizes/" + revision)
     seen = set()
     rows = []
-    for i in range(32):
+    for i in range(64 if name in FOCUS else 32):
         while True:
             if name == "boundary":
                 # Split evenly between exact squares and nearby rectangles.
@@ -49,6 +51,26 @@ def draws(name, revision):
             elif name == "short":
                 case = (draw(8, 96), draw(4, 96), draw(1, 16) if i % 2 else draw(17, 128))
                 label = "shallow" if i % 2 else "compact"
+            elif name == "column":
+                m = draw(1, 16) if i % 2 else draw(17, 512)
+                case = (m, 1, draw(2049, 8192))
+                label = "few_rows" if m <= 16 else "tall"
+            elif name == "narrow":
+                m = draw(1, 16) if i % 2 else draw(17, 128)
+                case = (m, draw(2, 4), draw(128, 8192))
+                label = "few_rows" if m <= 16 else "tall"
+            elif name == "long_dots":
+                # All sixteen output shapes, once in each depth range.
+                lo, hi = ((8193, 12544), (12545, 16384),
+                          (16385, 32768), (32769, 65536))[i // 16]
+                case = (1 + (i // 4) % 4, 1 + i % 4, draw(lo, hi))
+                label = f"to{hi}"
+            elif name == "wide":
+                width = 512 * draw(1, 4)
+                if i % 2:
+                    width += draw(1, 63) * (-1 if i % 4 == 1 else 1)
+                case = (draw(17, 256), width, draw(193, 768))
+                label = "partial" if i % 2 else "aligned"
             else:
                 raise ValueError(f"unknown group {name}")
             if case not in seen:
@@ -95,7 +117,9 @@ def prepare(folder, build=None, previous=None):
     return distinct(pin)
 
 
-def run(folder, build, previous, panel, table):
+def run(folder, build, previous, panel, table, focus=False):
+    work, peers, expected = (FOCUS, SELECTED, 256) if focus else (WORK, RIVALS, 128)
+    require(panel is None or panel in work, "panel and comparison disagree")
     require(bool(build) == bool(previous), "provide both builds to measure")
     if build:
         build, previous = build.resolve(), previous.resolve()
@@ -103,15 +127,15 @@ def run(folder, build, previous, panel, table):
         verify(previous)
     revision = prepare(folder, build, previous)
     print("Drawing dimensions from", revision)
-    all_cases = [tuple(row.split()[1:]) for name in WORK for row in draws(name, revision)]
-    require(len(all_cases) == len(set(all_cases)) == 128, "repeated confirmation case")
-    for name in [panel] if panel else WORK:
+    all_cases = [tuple(row.split()[1:]) for name in work for row in draws(name, revision)]
+    require(len(all_cases) == len(set(all_cases)) == expected, "repeated confirmation case")
+    for name in [panel] if panel else work:
         cases = draws(name, revision)
         if build:
-            entries = dict(cob=COB, base=str(previous / COB), **RIVALS)
-            balanced.measure(name, folder, build, cases, SEEDS, entries, WORK[name])
-        methods = ("cob", "base", *RIVALS)
-        rows = balanced.replay(name, folder, cases, SEEDS, methods, WORK[name], table)
+            entries = dict(cob=COB, base=str(previous / COB), **peers)
+            balanced.measure(name, folder, build, cases, SEEDS, entries, work[name])
+        methods = ("cob", "base", *peers)
+        rows = balanced.replay(name, folder, cases, SEEDS, methods, work[name], table)
         for group in dict.fromkeys(r["family"] for r in rows):
             speeds = [r["speed"] for r in rows if r["family"] == group]
             print(group, f"{sum(x > 1 for x in speeds)}/{len(speeds)}",
@@ -126,7 +150,9 @@ if __name__ == "__main__":
     cli.add_argument("folder", type=Path)
     cli.add_argument("--build", type=Path)
     cli.add_argument("--previous", type=Path)
-    cli.add_argument("--panel", choices=WORK)
+    cli.add_argument("--panel", choices=(*WORK, *FOCUS))
+    cli.add_argument("--focus", action="store_true",
+                     help="wide and narrow outputs against the four selected rivals")
     cli.add_argument("--table", action="store_true")
     args = cli.parse_args()
-    run(args.folder, args.build, args.previous, args.panel, args.table)
+    run(args.folder, args.build, args.previous, args.panel, args.table, args.focus)
