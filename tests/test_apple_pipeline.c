@@ -959,6 +959,16 @@ int main(void)
             !check(13, 513, k, 1, MIXED) || !check_reciprocal(7, 512, k, t % 2, LONG_GAP))
             return EXIT_FAILURE;
     }
+    /* Transpose A during the first tile. Exercise partial input rows,
+       output strips, depth tails and the last 16 positions of the buffer. */
+    for (int i = 0; i < 16; ++i) {
+        if (!check(8 + i % 9, 65 + i, 497 + i, i % 2, MIXED) ||
+            !check(8 + i % 9, 512 - i, 1024 + i, 1, HALF_ROW))
+            return EXIT_FAILURE;
+    }
+    if (!check(7, 65, 513, 0, MIXED) || !check(8, 64, 513, 1, MIXED) ||
+        !check(16, 513, 511, 0, MIXED))
+        return EXIT_FAILURE;
     /* Direct reads of compact B around the panel capacity limits. */
     if (!check(17, 512, 193, 0, MIXED) || !check(170, 512, 768, 0, MIXED) ||
         !check(171, 512, 768, 0, MIXED) || !check(256, 1024, 767, 0, MIXED) ||

@@ -222,20 +222,43 @@ COB_SME_INLINE void cob_sme_narrow_step(svfloat32x4_t av, const float *b, size_t
 }
 
 COB_SME_INLINE void cob_sme_narrow_block(const float *a, size_t lda, const float *b, size_t ldb,
-                                         size_t height, size_t width, size_t depth,
-                                         unsigned bands) __arm_streaming __arm_inout("za")
+                                         size_t height, size_t width, size_t depth, unsigned bands,
+                                         float *packed) __arm_streaming __arm_inout("za")
 {
     const svbool_t live = svwhilelt_b32_u64(0, depth);
     svfloat32x4_t r0 = cob_sme_zip_rows(a, lda, height, live, 0, 0, 0);
     svfloat32x4_t r1 = cob_sme_zip_rows(a, lda, height, live, 1, 0, 0);
     svfloat32x4_t r2 = cob_sme_zip_rows(a, lda, height, live, 2, 0, 0);
     svfloat32x4_t r3 = cob_sme_zip_rows(a, lda, height, live, 3, 0, 0);
-    cob_sme_narrow_step(COB_COLUMNS(0), b, ldb, width, 0, depth, bands);
-    cob_sme_narrow_step(COB_COLUMNS(1), b, ldb, width, 4, depth, bands);
-    cob_sme_narrow_step(COB_COLUMNS(2), b, ldb, width, 8, depth, bands);
-    cob_sme_narrow_step(COB_COLUMNS(3), b, ldb, width, 12, depth, bands);
+    const svfloat32x4_t v0 = COB_COLUMNS(0);
+    const svfloat32x4_t v1 = COB_COLUMNS(1);
+    const svfloat32x4_t v2 = COB_COLUMNS(2);
+    const svfloat32x4_t v3 = COB_COLUMNS(3);
+    if (packed) svst1_f32_x4(svptrue_c32(), packed, v0);
+    cob_sme_narrow_step(v0, b, ldb, width, 0, depth, bands);
+    if (packed) svst1_f32_x4(svptrue_c32(), packed + 64, v1);
+    cob_sme_narrow_step(v1, b, ldb, width, 4, depth, bands);
+    if (packed) svst1_f32_x4(svptrue_c32(), packed + 128, v2);
+    cob_sme_narrow_step(v2, b, ldb, width, 8, depth, bands);
+    if (packed) svst1_f32_x4(svptrue_c32(), packed + 192, v3);
+    cob_sme_narrow_step(v3, b, ldb, width, 12, depth, bands);
 }
 #undef COB_COLUMNS
+
+/* Use the transposed vectors twice. The first 64 output columns
+   consume them immediately. The rest read the saved copy. Rounding
+   the final group up to 16 still fits in the 512-deep buffer. */
+COB_SME_INLINE void cob_sme_pack_short_first(size_t m, size_t depth, const float *a, size_t lda,
+                                             const float *b, size_t ldb,
+                                             float *packed) __arm_streaming __arm_inout("za")
+{
+    svzero_za();
+    size_t p = 0;
+    for (; p + 16 <= depth; p += 16)
+        cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, m, 64, 16, 4, packed + p * 16);
+    if (p < depth)
+        cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, m, 64, depth - p, 4, packed + p * 16);
+}
 
 COB_SME_INLINE void cob_sme_reduce_narrow(float *c, size_t ldc, size_t height, size_t width,
                                           bool pair, bool add) __arm_streaming __arm_inout("za")
@@ -270,12 +293,12 @@ COB_SME_INLINE void cob_sme_narrow_tile(const float *a, size_t lda, const float 
             for (size_t r = 0; r < height; ++r)
                 __asm__ volatile("prfm pldl2keep, [%0]" ::"r"(a + r * lda + p + 64));
         if (height == 16)
-            cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, 16, width, 16, bands);
+            cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, 16, width, 16, bands, NULL);
         else
-            cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, height, width, 16, bands);
+            cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, height, width, 16, bands, NULL);
     }
     if (p < depth)
-        cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, height, width, depth - p, bands);
+        cob_sme_narrow_block(a + p, lda, b + p * ldb, ldb, height, width, depth - p, bands, NULL);
     if (bands >= 3)
         cob_sme_write_short_c((int)height, (int)width, c, (int)ldc, !add);
     else

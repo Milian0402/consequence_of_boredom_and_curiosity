@@ -1003,6 +1003,10 @@ COB_SME_INLINE void cob_sme_add_short_c(int m, int width, float *c, size_t strid
     }
 }
 
+COB_SME_INLINE void cob_sme_pack_short_first(size_t m, size_t depth, const float *a, size_t lda,
+                                             const float *b, size_t ldb,
+                                             float *packed) __arm_streaming __arm_inout("za");
+
 /* Pack only the short operand. Accumulate depth panels separately
    before adding them to C, so very long products avoid a single chain. */
 COB_SME_INLINE void cob_sme_transposed_short_rows(int m, int n, int k, const float *a, int lda,
@@ -1018,8 +1022,15 @@ COB_SME_INLINE void cob_sme_transposed_short_rows(int m, int n, int k, const flo
     _Alignas(64) float packed_a[max_panel * 16];
     for (size_t p = 0; p < (size_t)k; p += panel_depth) {
         const int depth = (int)min_size(panel_depth, k - p);
-        cob_sme_pack_short_a(m, depth, a + p, lda, packed_a);
-        for (size_t j = 0; j < (size_t)n; j += 64) {
+        size_t start = 0;
+        if (m >= 8 && n > 64 && n <= 512) {
+            cob_sme_pack_short_first(m, depth, a + p, lda, b + p * ldb, ldb, packed_a);
+            cob_sme_add_short_c(m, 64, c, ldc, p == 0);
+            start = 64;
+        } else {
+            cob_sme_pack_short_a(m, depth, a + p, lda, packed_a);
+        }
+        for (size_t j = start; j < (size_t)n; j += 64) {
             const int width = (int)min_size(64, n - j);
             const svcount_t mask = svwhilelt_c32_u64(0, width, 4);
             svzero_za();
