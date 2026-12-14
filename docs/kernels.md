@@ -44,6 +44,16 @@ The [tile selectors](../src/cob_sme_plan.h) and [streaming kernels](../src/cob_s
 
 Arm64 also has an 8 × 8 NEON kernel. On Linux x86-64, COB can select AVX-512 or AVX2/FMA at runtime. The optional streamed-B kernel covers 24–160 rows, 1024–4096 columns and depths of 96–384, with at least eight columns per row and at most 49,152 elements in A. [x86 installed-library comparison](audits/2026-11-25-ranking/stream-b-release/README.md)
 
+### Reusing packed operands
+
+The Apple [packed-input kernel](../src/cob_sme_reuse.inc) reads the library’s existing 32-wide panels. A 32 × 32 output tile fills the four FP32 tiles in ZA. Predicates limit reads and writes to the requested output, including when the caller uses only a prefix of either packed operand. The last depth term is handled separately when K is odd.
+
+- With **B packed**, COB transposes at most 128 rows and 4,096 terms of A into 2 MiB of temporary storage and reuses that block across the output columns.
+- With **both operands packed**, it reads both panels directly and allocates no scratch space.
+- When K exceeds 4,096, the next block reloads the partial sums into ZA before the first multiply. This preserves the FP32 addition order across blocks. Starting the block at zero and adding the two results afterward changes the rounding.
+
+The [selector](../src/gemm.c) favors this path on partial or unaligned output, deep tall products and some wide products with packed B. It keeps existing kernels for aligned squares. The packed calls have their own [comparison](../tools/apple-pairs/confirmation.md#reusing-packed-inputs) and do not run the input checks described below.
+
 ### Apple accuracy on long reductions
 
 The [input check](../src/cob_sme_accuracy.inc) starts at K = 302. A chain of 301 fused multiply-adds has a worst-case roundoff budget below 0.002 for inputs of magnitude at most one with round-to-nearest. For some products at K = 302–408, the kernel first checks a prefix of 16 to 272 reduction terms. It verifies that every value in this prefix has magnitude at most 0.5 on either all rows of A or all columns of B. If so, the partial sums grow more slowly and the chain still fits this budget.
@@ -52,9 +62,13 @@ The one-column kernel uses many independent partial sums. It combines pairs of t
 
 For longer products COB estimates how much the terms of a dot product reinforce or cancel each other. It samples up to 16 rows and columns at up to 64 depth positions. The check looks for aligned dots, repeated magnitudes, mostly empty lines, and inputs that put almost all their weight on different parts of K. Large products and some vectors get a further check for cancellation between groups of four samples. Both adding quadrants in Strassen and rounding successive increments in the same direction can magnify the error.
 
-One [outlying pair](../tools/apple-pairs/outliers.py) can escape the sample. COB checks short runs in the cheaper input first and can skip the second input when the first looks ordinary. It checks both ends, four values every 256 terms, and the middle from K = 1024. It also checks for low variation and for signs that repeat every four terms. When the sampled dots are correlated, a repeating pair of magnitudes within 512 terms can trigger wider sums.
+One [outlying pair](../tools/apple-pairs/outliers.py) can escape the sample. COB checks short runs in the cheaper input first and can skip the second input when the first looks ordinary. It checks both ends and probes every 241 terms starting at index 113. Each probe can expand from four to eight terms. At K ≥ 1024 it also checks four terms near the middle. It looks for low variation and for signs that repeat every four terms. When the sampled dots are correlated, a repeating pair of magnitudes within 512 terms can trigger wider sums.
 
 Two unrelated-looking vectors can reinforce each other for part of a dot product and then cancel. When K ≥ 512, M ≥ 5 and N ≥ 16, an otherwise ordinary product can get a [sign check](../src/cob_sme_signs.inc). It splits 48 signs per vector into four interleaved bands. A pattern and its complement go into the same bucket. A possible match gets a second check over a longer window before COB switches to FP64. The index covers at most 16,384 rows at once.
+
+At K ≥ 3072, [additional windows](../tools/apple-pairs/windows.py) can reveal cancellation even when the middle of the reduction consists of unrelated terms. The check compares a 16-bit sign pattern with its counterpart and complement. A possible match prompts a larger check over 80 terms. The Gram kernel checks more windows because each pair of input rows also appears as a pair of columns.
+
+Occasionally a few rows and columns in mixed data look nearly constant. For sufficiently large products COB can compute the ordinary result with the classical kernel and recompute those rows and columns in FP64. Strassen could spread an exceptional input across quadrants. Each repair gathers at most 256 rows or columns and at most one in 32 of either dimension. The gather buffer is limited to 32 MiB. If too many lines qualify or allocation fails, the whole calculation uses the wider sum.
 
 COB can switch to short classical reductions, combine groups of 64 to 256 FP32 terms in FP64 for long reductions, or use [FP64 SME arithmetic](../src/cob_sme_wide.inc). When an ordinary product has K ≥ 4096, COB also looks for unexpectedly large results. It recomputes isolated entries in FP64 and can recompute a whole 128 × 256 tile when many entries in it are large. If the guarded path runs out of workspace, 64 doubles on the stack suffice to finish it.
 
@@ -73,7 +87,7 @@ One level of Strassen replaces eight half-size products with seven. On Apple SME
 
 In the default Apple build the fused square crossover is 2560. Eligible rectangles require a harmonic mean of at least 3072, a shortest dimension of at least 1536, an aspect ratio of at most 8 and a combined area of at most 2²⁸ elements across A, B and C. The fused path caps M and N at 16384 and K at 32768. When M, N and K each reach 1536, an incomplete 32-row or 32-column output tile selects the classical kernel. On 16 such large products it was 6.0% faster on average than the previous fused path. An aligned output can still use Strassen with an odd K by adding the last depth term separately.
 
-A second level uses 49 inner products in one streaming region. Each dimension of the even core must be a multiple of 128 between 4096 and 16384, with a harmonic mean of at least 6656. Three additional half-size matrices share the allocation with the packed panels. Failure to allocate the two-level workspace triggers a one-level retry.
+A second level uses 49 inner products in one streaming region. Each dimension of the even core must be a multiple of 128 between 4096 and 16384, with a harmonic mean of at least 6656. When sampled peak magnitudes multiply to more than 0.5, the two-level kernel caps the inner reduction depth at 640 terms to limit rounding in the quadrant sums. Three additional half-size matrices share the allocation with the packed panels. Failure to allocate the two-level workspace triggers a one-level retry.
 
 | Square side | Preferred levels for ordinary signed inputs | Workspace | One-level retry |
 |---:|---:|---:|---:|

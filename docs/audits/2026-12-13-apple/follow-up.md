@@ -82,6 +82,27 @@ On all 16 products where that rule applied, the classical kernel was faster. Its
 
 The [raw development trial](checks/ragged.csv.gz) pairs four rounds on each of two seeds. `v250` is `6617064`. `class` adds an early return of 1 in `cob_sme_ragged_output` when M, N and K each reach 2048. `op` and `maxmul` are OpenBLAS and MaxMulSK. The comparison uses the median paired ratio for each shape. These repeat measurements have no effect on the earlier win counts.
 
+## Vectors, changing inputs and inference
+
+These [separate comparisons](../../../tools/apple-pairs/geometry.md#additional-controls) use the first December build (`8dd7d09`) as the previous version. The lead counts compare each build independently with the fastest external method per shape. The last column compares the two builds directly using the median of paired time ratios, then a geometric mean across shapes.
+
+| Inputs | Leads on `6617064` | Previous leads | Speed vs fastest rival | Speed vs previous |
+|---|---:|---:|---:|---:|
+| [One to four columns](controls/vectors.csv) | 64/96 | 6/96 | 1.336× | 1.665× |
+| [Compact](controls/compact.csv) | 16/16 | 16/16 | 1.106× | 0.998× |
+| [9,344 square](controls/large.csv) | 1/1 | 1/1 | 1.217× | 0.993× |
+| [Changing buffers](controls/rotating.csv) | 7/9 | 9/9 | 1.095× | 0.959× |
+| [Device inference](controls/device.csv) | 12/13 | 3/13 | 1.219× | 1.371× |
+| [Server inference](controls/server.csv) | 67/69 | 45/69 | 1.229× | 1.241× |
+
+One of the 96 vector shapes appeared in prior development timings. On the other 95, `6617064` led 63 and averaged 1.334× the fastest rival per shape.
+
+The comparison includes 14 rival configurations except on the largest square, which has six. All 208,128 batches are included. The two changing-buffer losses came on the 512 and 1,024 squares. MaxMulSK led both. On server inference the closest loss was less than 0.1% against MaxMulSK on 6,144 × 6,000 × 2,048. The other loss was against vDSP on 3,072 × 1 × 1,024. The same vector occurs in the device list.
+
+### Half a million terms
+
+[Six more DeepBench products](depths/depths.csv) require K = 500,000, beyond the usual 65,536 cap. Both LIBXSMM modes were omitted after the initial check stalled. The [separate protocol](../../../tools/apple-pairs/geometry.md) retains all 4,704 batches, including [errors above 0.002](depths/depths-errors.csv). COB passed all six with a maximum error below 0.000356 and led four. Eigen led on both single-column products. In this small group the mean speed ratio was **1.822×** against the fastest qualifying rival and **1.427×** against the fastest measured rival regardless of error.
+
 ## Accuracy outside the ranking
 
 The largest absolute error for COB across the 90 timed shapes was 0.000280 or less. The [six additional suites](README.md#additional-accuracy-checks-on-the-follow-up-build) covered 326,807 deliberately varied products. In them, build `6617064` stayed below 0.002.
@@ -117,6 +138,8 @@ From the repository root, the main offline check needs only Python’s standard 
 audit=docs/audits/2026-12-13-apple
 python3 "$audit/verify.py"
 python3 tools/apple-pairs/recheck.py "$audit/geometry"
+python3 tools/apple-pairs/recheck.py "$audit/controls" --controls
+python3 tools/apple-pairs/depths.py "$audit/depths"
 python3 "$audit/timing.py" "$audit/next" public unseen edges --per-seed
 for panel in public unseen edges; do
     python3 tools/apple-rank/score.py "$panel" "$audit/next"
