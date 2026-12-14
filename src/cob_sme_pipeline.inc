@@ -486,7 +486,7 @@ COB_SME_INLINE size_t cob_sme_bottom(size_t m, size_t n, size_t depth, const flo
    then each subsequent tile pair transposes the next 16 rows of A. */
 COB_SME_INLINE void cob_sme_first_pair(size_t m, size_t depth, const float *a, size_t lda,
                                        const float *b, size_t ldb, float *c, size_t ldc, float *ap,
-                                       float *bp, size_t kc, bool stream,
+                                       float *bp, size_t kc, bool stream, bool first,
                                        float *scratch) __arm_streaming __arm_inout("za")
 {
     pack_A_block(a, lda, 0, 32, 0, depth, kc, ap, scratch);
@@ -507,7 +507,7 @@ COB_SME_INLINE void cob_sme_first_pair(size_t m, size_t depth, const float *a, s
                 else
                     micro_kernel_1x4(left, right, depth);
             }
-            cob_sme_finish_tile(c + row * ldc + j, ldc, height, 64, true, stream);
+            cob_sme_finish_tile(c + row * ldc + j, ldc, height, 64, first, stream);
         }
     }
 }
@@ -541,7 +541,7 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_stream(
         const bool begin = !t && group == 64 && m >= 49 && n >= 256 && !prepare;
         if (begin)
             cob_sme_first_pair(m, depth, a, lda, b, ldb, c, ldc, ap, buffer, kc,
-                               k <= kc && k <= 1024, scratch);
+                               k <= kc && k <= 1024, true, scratch);
         else if (!prepared)
             pack_A_block(a, lda, 0, m, t, depth, kc, ap, scratch);
         else if (m % 16)
@@ -741,6 +741,58 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_direct_rows(
     return 1;
 }
 
+/* Use four tiles at the start of a resident stripe to hide most
+   of the cost of packing B. The last two tiles can already transpose
+   the next 16 rows into the space at the front of A. */
+COB_SME_INLINE void cob_sme_first_rows(size_t n, size_t k, const float *a, size_t lda,
+                                       const float *b, size_t ldb, float *c, size_t ldc, float *ap,
+                                       float *bp, size_t kc, bool first,
+                                       bool stream) __arm_streaming __arm_inout("za")
+{
+    _Alignas(64) float scratch[16 * 64];
+    cob_sme_first_pair(64, k, a, lda, b, ldb, c, ldc, ap, bp, kc, stream, first, scratch);
+    for (size_t j = 128; j < n; j += 64) {
+        const size_t width = min_size(n - j, 64);
+        const size_t future = n - j > 64 ? min_size(n - j - 64, 64) : 0;
+        /* The third panel is still unpacked. Row 0 prepares it,
+           leaving three tiles to prepare its successor. Subsequent
+           panels can share that copy over all four tiles. */
+        const size_t start = j == 128 ? 16 : 0;
+        const size_t span = start ? k / 12 * 4 : k / 4;
+        const size_t copied = start ? span * 3 : span * 4;
+        float *active = bp + j * kc;
+        if (start) {
+            cob_wide_first((int)k, ap, b + j, (int)ldb, svptrue_c32(), active, true);
+            cob_sme_finish_tile(c + j, ldc, 16, 64, first, stream);
+        }
+        if (future && copied < k)
+            cob_sme_pack_columns(b + j + 64 + copied * ldb, ldb, k - copied, future,
+                                 active + kc * 64 + copied * 64, 64 * kc);
+        for (size_t row = start; row < 64; row += 16) {
+            float *left = ap + row * kc;
+            svzero_za();
+            if (future) {
+                size_t t = ((row - start) / 16) * span;
+                const float *source = b + j + 64 + t * ldb;
+                float *next = active + 64 * kc + t * 64;
+                if (start)
+                    cob_sme_advance_three(left, active, source, ldb, next, span, future);
+                else
+                    cob_sme_advance_one(left, active, source, ldb, next, span, future);
+                if (copied < k)
+                    micro_kernel_1x4(left + copied * 16, active + copied * 64, k - copied);
+            }
+            /* On the final panel, recycle the space left by the
+               first row tile to start alternating A buffers. */
+            else if (row >= 32)
+                cob_sme_advance_a(left, active, k, a + 64 * lda, lda, ap, row == 48);
+            else
+                micro_kernel_1x4(left, active, k);
+            cob_sme_finish_tile(c + row * ldc + j, ldc, 16, width, first, stream);
+        }
+    }
+}
+
 /* Keep a slice of B in L2 and alternate two panels of A. The first
    two output tiles of each full row panel prepare the next panel. For
    short reductions the first output row panel also packs B. */
@@ -749,23 +801,29 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_resident(
     size_t ldc, float *ap, size_t kc, bool first, bool stream)
 {
     if (svcntsw() != 16) return 0;
-    const size_t initial = k <= 768 ? 16 : 0;
-    float *bp = ap + 32 * kc;
-    for (size_t r = 0; r <= initial; r += 16)
-        for (size_t p = 0; p < k; p += 16)
-            cob_sme_transpose(ap + r * kc + p * 16, a + r * lda + p, lda, svwhilelt_b32_u64(p, k));
-    if (!initial) {
-        cob_sme_pack_columns(b, ldb, k, n, bp, 64 * kc);
+    const bool begin = m >= 80 && n >= 256 && k >= 192;
+    const size_t initial = begin ? 64 : k <= 768 ? 16 : 0;
+    float *bp = ap + (begin ? 64 : 32) * kc;
+    if (begin) {
+        cob_sme_first_rows(n, k, a, lda, b, ldb, c, ldc, ap, bp, kc, first, stream);
     } else {
-        for (size_t j = 0; j < n; j += 64) {
-            const size_t width = min_size(64, n - j);
-            if (width == 64) {
-                cob_wide_first((int)k, ap, b + j, (int)ldb, svptrue_c32(), bp + j * kc, true);
-                cob_sme_finish_tile(c + j, ldc, 16, width, first, stream);
-            } else {
-                cob_wide_first((int)k, ap, b + j, (int)ldb, svwhilelt_c32_u64(0, width, 4),
-                               bp + j * kc, false);
-                cob_sme_write_short_c(16, (int)width, c + j, (int)ldc, first);
+        for (size_t r = 0; r <= initial; r += 16)
+            for (size_t p = 0; p < k; p += 16)
+                cob_sme_transpose(ap + r * kc + p * 16, a + r * lda + p, lda,
+                                  svwhilelt_b32_u64(p, k));
+        if (!initial) {
+            cob_sme_pack_columns(b, ldb, k, n, bp, 64 * kc);
+        } else {
+            for (size_t j = 0; j < n; j += 64) {
+                const size_t width = min_size(64, n - j);
+                if (width == 64) {
+                    cob_wide_first((int)k, ap, b + j, (int)ldb, svptrue_c32(), bp + j * kc, true);
+                    cob_sme_finish_tile(c + j, ldc, 16, width, first, stream);
+                } else {
+                    cob_wide_first((int)k, ap, b + j, (int)ldb, svwhilelt_c32_u64(0, width, 4),
+                                   bp + j * kc, false);
+                    cob_sme_write_short_c(16, (int)width, c + j, (int)ldc, first);
+                }
             }
         }
     }
@@ -777,7 +835,7 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_resident(
         /* Walk a large B panel in opposite directions on alternate
            row tiles. Keep partial tiles last so the two full tiles that
            prepare A never displace a narrow output kernel. */
-        const bool backwards = !initial && n % 64 == 0 && i % 32 != 0;
+        const bool backwards = n % 64 == 0 && i % 32 != 0;
         for (size_t offset = 0; offset < n; offset += 64) {
             const size_t j = backwards ? (n - 1) / 64 * 64 - offset : offset;
             const size_t width = min_size(64, n - j);
@@ -809,13 +867,14 @@ static int cob_sme_resident_b(int m, int n, int k, const float *a, int lda, cons
        of leaving a thin final stripe. At most 768 columns of a deep,
        wide product occupy up to 6 MiB, leaving room for the next row
        panels and the previous partial sums. */
-    const size_t limit = k <= 192                      ? 2048
-                         : n > 1024 && k > 2048        ? 768
-                         : cob_sme_tall_panel(m, n, k) ? 1024
-                                                       : 512;
+    const size_t limit = k <= 192                                   ? 2048
+                         : n > 1024 && k > 2048                     ? 768
+                         : k <= 1536 || cob_sme_tall_panel(m, n, k) ? 1024
+                                                                    : 512;
     const size_t stripes = ((size_t)n + limit - 1) / limit;
     const size_t nc = ((size_t)n + 64 * stripes - 1) / (64 * stripes) * 64;
-    float *workspace = aligned_alloc(128, (32 + nc) * kc * sizeof(float));
+    const size_t prefix = m >= 80 && nc >= 256 && kc >= 192 ? 64 : 32;
+    float *workspace = aligned_alloc(128, (prefix + nc) * kc * sizeof(float));
     if (!workspace) return 0;
     int ok = 1;
     for (size_t j = 0; j < (size_t)n;) {

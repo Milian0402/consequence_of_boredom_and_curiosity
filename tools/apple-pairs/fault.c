@@ -1,5 +1,5 @@
 /* Compile the two library translation units with the names of their
-   aligned allocators replaced. The test matrices themselves use malloc. */
+   allocators replaced. The test matrices themselves use malloc. */
 #include "cob_gemm.h"
 #include <errno.h>
 #include <math.h>
@@ -9,7 +9,7 @@
 #include <sys/sysctl.h>
 
 static int reject_at, attempts, failures;
-enum { REJECT_ALL = -1, REJECT_FIRST_AND_FOURTH = -2 };
+enum { REJECT_ALL = -1, REJECT_FIRST_AND_FOURTH = -2, REJECT_INDEX = -3 };
 static size_t first_request;
 
 static int reject(size_t size)
@@ -22,6 +22,18 @@ static int reject(size_t size)
         return 1;
     }
     return 0;
+}
+
+/* Count the optional sign index separately from the packing and
+   accumulation buffers, which have their own failure sequence. */
+static int index_rejections;
+void *test_malloc(size_t size)
+{
+    if (reject_at == REJECT_INDEX || reject_at == REJECT_ALL) {
+        ++index_rejections;
+        return NULL;
+    }
+    return malloc(size);
 }
 
 void *test_aligned_alloc(size_t alignment, size_t size)
@@ -94,7 +106,7 @@ static int product(int m, int n, int k, enum input kind, int fail)
                 continue;
             }
             double ref = kind == SPARSE && j >= n / 2 ? 0 : expected;
-            if (kind == OFF_GRID && j == n - 1) ref += (double)a[k-1] * delta;
+            if (kind == OFF_GRID && j == n - 1) ref += (double)a[k - 1] * delta;
             double error = fabs(value - ref);
             if (!(error <= .002)) ++bad;
             if (error > max) max = error;
@@ -139,13 +151,16 @@ static int patch(int fail)
         bits = (bits ^ (bits >> 16)) * UINT32_C(0x7feb352d);
         float shared = (bits >> 8) * 0x1p-23f - 1.f;
         const float x[2] = {((p * 43 + 17) % 509 - 256) / 512.f, shared};
-        const float y[2] = {((p * 79 + 41) % 503 - 249) / 512.f, shared};
+        /* Change one sign in three to stay below the input correlation
+           threshold while leaving a large patch for the output test. */
+        const float y[2] = {((p * 79 + 41) % 503 - 249) / 512.f, p % 3 ? shared : -shared};
         for (int i = 0; i < m; ++i) a[i * lda + p] = x[i >= 122];
         for (int j = 0; j < ldb; ++j) b[p * ldb + j] = j < n ? y[j >= 248] : NAN;
         for (int i = 0; i < 2; ++i)
             for (int j = 0; j < 2; ++j) expected[i][j] += (double)x[i] * y[j];
     }
     for (int i = 0; i < m; ++i) a[i * lda + k] = NAN;
+    index_rejections = 0;
     for (int p = 0; p < m * ldc; ++p) c[p] = NAN;
     attempts = failures = 0;
     reject_at = fail;
@@ -158,12 +173,62 @@ static int patch(int fail)
         for (int j = n; j < ldc; ++j)
             if (!isnan(c[i * ldc + j])) ++bad;
     }
-    printf("Four partly filled tiles, requested failure %d, rejected %d of %d, %d wrong\n",
-           fail, failures, attempts, bad);
+    printf("Four partly filled tiles, requested failure %d, rejected %d indexes and "
+           "%d of %d workspaces, %d wrong\n", fail, index_rejections, failures, attempts, bad);
     free(a);
     free(b);
     free(c);
+    if (fail == REJECT_INDEX || fail == REJECT_ALL)
+        return index_rejections == 1 && (fail == REJECT_INDEX || failures) && !bad;
     return attempts >= 4 && (!fail || failures) && !bad;
+}
+
+/* A rejection can occur before the transpose check, after preparing
+   the norms, or after the FP64 path has written the first 192 rows. */
+static int gram(int biased, int fail)
+{
+    const int m = biased ? 385 : 131, k = biased ? 513 : 1031;
+    const int lda = k + 1, ldb = m + 3, ldc = m + 5;
+    float *a = malloc(m * lda * sizeof(*a));
+    float *b = malloc(k * ldb * sizeof(*b));
+    float *c = malloc(m * ldc * sizeof(*c));
+    double *ref = calloc((size_t)m * m, sizeof(*ref));
+    if (!a || !b || !c || !ref) exit(EXIT_FAILURE);
+    uint32_t bits = 93;
+    for (int i = 0; i < m; ++i) {
+        for (int p = 0; p < k; ++p) {
+            bits = 1664525u * bits + 1013904223u;
+            float x = (bits >> 9) * 0x1p-23f;
+            a[i * lda + p] = b[p * ldb + i] = biased ? .75f + x * .25f : x - .5f;
+        }
+        a[i * lda + k] = NAN;
+    }
+    for (int p = 0; p < k; ++p)
+        for (int j = m; j < ldb; ++j) b[p * ldb + j] = NAN;
+    for (int i = 0; i < m; ++i) {
+        for (int p = 0; p < k; ++p)
+            for (int j = 0; j < m; ++j) ref[i * m + j] += (double)a[i * lda + p] * b[p * ldb + j];
+        for (int j = 0; j < ldc; ++j) c[i * ldc + j] = NAN;
+    }
+    attempts = failures = 0;
+    reject_at = fail;
+    cob_sgemm_rowmajor(m, m, k, a, lda, b, ldb, c, ldc);
+    reject_at = 0;
+    int bad = 0;
+    for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < m; ++j)
+            if (!(fabs(c[i * ldc + j] - ref[i * m + j]) <= .002)) ++bad;
+        for (int j = m; j < ldc; ++j)
+            if (!isnan(c[i * ldc + j])) ++bad;
+    }
+    printf("Gram %s, requested failure %d, rejected %d of %d, first %zu, %d wrong\n",
+           biased ? "biased" : "mixed", fail, failures, attempts, first_request, bad);
+    free(a);
+    free(b);
+    free(c);
+    free(ref);
+    if (!biased && first_request != (size_t)((m + 15) & ~15) * sizeof(double)) return 0;
+    return !bad && (fail ? failures > 0 : attempts == (biased ? 3 : 2));
 }
 
 int main(void)
@@ -203,8 +268,19 @@ int main(void)
         ok &= product(131, 197, 1281, OFF_GRID, 0);
         ok &= product(131, 197, 1281, OFF_GRID, 2);
     }
+    ok &= gram(0, 0);
+    ok &= gram(0, 1);
+    ok &= gram(0, 2);
+    ok &= gram(0, REJECT_ALL);
+    int f64 = 0;
+    size = sizeof(f64);
+    if (!sysctlbyname("hw.optional.arm.FEAT_SME_F64F64", &f64, &size, NULL, 0) && f64) {
+        ok &= gram(1, 0);
+        ok &= gram(1, 2);
+    }
     ok &= patch(0);
     ok &= patch(3);
+    ok &= patch(REJECT_INDEX);
     ok &= patch(REJECT_ALL);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -4365,7 +4365,8 @@ extern int cob_sgemm_sme_wide(int m, int n, int k, const float* a, int lda,
 
 extern int cob_sgemm_sme_fixed(int m, int n, int k, const float *a, int lda, const float *b,
                                int ldb, float *c, int ldc, int group, float step_a, float step_b);
-extern int cob_sme_half_prefix(const float *b, size_t count);
+extern int cob_sme_peak_below(const float *out, size_t rows, size_t width, size_t stride,
+                              float bound);
 
 #include "cob_sme_accuracy.inc"
 #include "cob_neon_tiny.inc"
@@ -4483,6 +4484,8 @@ const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const f
         cob_sme_fixed_format fmt;
         if (cob_sme_fixed_candidate(m, n, k, a, k, b, n, pattern, &fmt))
             return fmt.group == 4 ? "sme_int8_candidate" : "sme_int16_candidate";
+        if (pattern == COB_DOTS_PARALLEL && cob_sme_maybe_gram(m, n, k, a, k, b, n))
+            return "sme_gram_candidate";
         if (pattern == COB_DOTS_PARALLEL) return "sme_wide_guard";
         if (pattern == COB_DOTS_SPARSE) return "sme_sparse_guard";
         if (pattern == COB_DOTS_COHERENT && (k > 512 || m <= 16 || n == 1))
@@ -4702,6 +4705,9 @@ void cob_sgemm_rowmajor_base(
         cob_sme_fixed_format fmt;
         if (cob_sme_fixed_candidate(m, n, k, a, lda, b, ldb, pattern, &fmt) &&
             cob_sgemm_sme_fixed(m, n, k, a, lda, b, ldb, c, ldc, fmt.group, fmt.left, fmt.right))
+            return;
+        if (pattern == COB_DOTS_PARALLEL && cob_sme_maybe_gram(m, n, k, a, lda, b, ldb) &&
+            cob_sme_gram_product(m, k, a, lda, b, ldb, c, ldc))
             return;
         if (cob_sme_coherent_product(m, n, k, a, lda, b, ldb, c, ldc, pattern)) return;
         /* On small outputs a single high-magnitude pair can dominate

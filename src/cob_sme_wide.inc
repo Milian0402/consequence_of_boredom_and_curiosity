@@ -213,29 +213,69 @@ int cob_sgemm_sme_wide(int m, int n, int k, const float *a, int lda, const float
     return 1;
 }
 
-/* Check a compact prefix of B in streaming mode. Two four-vector
-   extrema cover all columns, even when the last load is partial. */
-__attribute__((visibility("hidden"))) __arm_locally_streaming int
-cob_sme_half_prefix(const float *b, size_t count)
+/* Reduce four vectors of minima and maxima. Check compact buffers as
+   a single long row. A strided view covers the first terms of every
+   row in A or an off-diagonal region of a symmetric product. */
+COB_SME_INLINE int cob_sme_below(const float *out, size_t rows, size_t max_width, size_t stride,
+                                 float bound, size_t first_row, bool lower) __arm_streaming
 {
-    if (svcntsw() != 16) return 0;
     const svbool_t lanes = svptrue_b32();
     const svfloat32_t z = svdup_f32(0.f);
     svfloat32x4_t hi = svcreate4_f32(z, z, z, z), lo = hi;
-    size_t i = 0;
-    for (; i + 64 <= count; i += 64) {
-        const svfloat32x4_t v = svld1_f32_x4(svptrue_c32(), b + i);
-        hi = svmaxnm_f32_x4(hi, v);
-        lo = svminnm_f32_x4(lo, v);
-    }
-    if (i < count) {
-        const svfloat32x4_t v = svld1_f32_x4(svwhilelt_c32_u64(i, count, 4), b + i);
-        hi = svmaxnm_f32_x4(hi, v);
-        lo = svminnm_f32_x4(lo, v);
+    for (size_t row = 0; row < rows; ++row) {
+        const float *b = out + row * stride;
+        const size_t width =
+            lower ? min_size(max_width, ((row + first_row) / 32 + 1) * 32) : max_width;
+        for (size_t i = 0; i < width; i += 64) {
+            const svfloat32x4_t v = svld1_f32_x4(svwhilelt_c32_u64(i, width, 4), b + i);
+            hi = svmaxnm_f32_x4(hi, v);
+            lo = svminnm_f32_x4(lo, v);
+        }
     }
 #define COB_PEAK(q) svmaxnm_f32_x(lanes, svget4_f32(hi, q), svneg_f32_x(lanes, svget4_f32(lo, q)))
     svfloat32_t p = svmaxnm_f32_x(lanes, COB_PEAK(0), COB_PEAK(1));
     svfloat32_t q = svmaxnm_f32_x(lanes, COB_PEAK(2), COB_PEAK(3));
 #undef COB_PEAK
-    return svmaxnmv_f32(lanes, svmaxnm_f32_x(lanes, p, q)) <= .5f;
+    return svmaxnmv_f32(lanes, svmaxnm_f32_x(lanes, p, q)) < bound;
+}
+
+__attribute__((visibility("hidden"))) __arm_locally_streaming int
+cob_sme_peak_below(const float *out, size_t rows, size_t width, size_t stride, float bound)
+{
+    return svcntsw() == 16 && cob_sme_below(out, rows, width, stride, bound, 0, false);
+}
+
+/* Collect the same four groups of twelve signs as cob_sign_row_bits.
+   A predicated last load clears inactive lanes. The caller reserves
+   storage in multiples of sixteen codes. */
+__attribute__((visibility("hidden"))) __arm_locally_streaming int
+cob_sme_column_signs(const float *b, size_t ldb, size_t n, uint64_t *out)
+{
+    if (svcntsw() != 16) return 0;
+    svbool_t p = svptrue_b32(), q = svptrue_b64();
+    for (size_t j = 0; j < n; j += 16) {
+        svuint32_t x = svdup_u32(0), y = x, z = x, t = x;
+        const svbool_t live = svwhilelt_b32_u64(j, n);
+#pragma clang loop unroll_count(12)
+        for (size_t k = 0; k < 12; k++) {
+            const float *row = b + j + k * 4 * ldb;
+            x = svsri_n_u32(svreinterpret_u32_f32(svld1_f32(live, row)), x, 1);
+            y = svsri_n_u32(svreinterpret_u32_f32(svld1_f32(live, row + ldb)), y, 1);
+            z = svsri_n_u32(svreinterpret_u32_f32(svld1_f32(live, row + 2 * ldb)), z, 1);
+            t = svsri_n_u32(svreinterpret_u32_f32(svld1_f32(live, row + 3 * ldb)), t, 1);
+        }
+        svuint32_t lo = svlsr_n_u32_x(p, svsri_n_u32(y, x, 12), 8);
+        svuint32_t hi = svlsr_n_u32_x(p, svsri_n_u32(t, z, 12), 8);
+#define STORE8(IX, FN)                                                                             \
+    do {                                                                                           \
+        svuint64_t left = FN(lo);                                                                  \
+        svuint64_t right = FN(hi);                                                                 \
+        svuint64_t both = svorr_u64_x(q, left, svlsl_n_u64_x(q, right, 24));                       \
+        svst1_u64(q, out + j + IX, both);                                                          \
+    } while (0)
+        STORE8(0, svunpklo_u64);
+        STORE8(8, svunpkhi_u64);
+#undef STORE8
+    }
+    return 1;
 }

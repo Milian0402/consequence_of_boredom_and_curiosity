@@ -16,6 +16,11 @@ extern int cob_sgemm_sme_fused_tiles(int, int, int, const float *, int, const fl
 extern int cob_sgemm_sme_fixed(int, int, int, const float *, int, const float *, int, float *,
                                int, int, float, float);
 
+extern int cob_sme_gram(size_t, size_t, const float *, size_t, const float *, size_t, float *,
+                        size_t, double *);
+
+extern int cob_sme_column_signs(const float *, size_t, size_t, uint64_t *);
+
 enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC, NEAR_ONE, SEPARATE, SWAPPED, BANDS,
                SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN, BIASED, HALFWAY };
 
@@ -332,6 +337,123 @@ static int check_periodic_column(int kind)
     return ok;
 }
 
+/* Check all twelve positions of each of the four interleaved bands,
+   including the inactive lanes of the final vector. */
+static int check_signs(size_t n)
+{
+    size_t stride = n + 3, padded = (n + 15) / 16 * 16;
+    float *b = matrix(48 * stride);
+    uint64_t *bits = malloc((padded + 2) * sizeof(*bits));
+    if (!bits) exit(EXIT_FAILURE);
+    memset(bits, 0xff, (padded + 2) * sizeof(*bits));
+    uint32_t seed = 41;
+    for (size_t p = 0; p < 48; ++p) {
+        for (size_t j = 0; j < n; ++j) {
+            seed = 1664525u * seed + 1013904223u;
+            float x = (seed & 3) ? .75f : 0.f;
+            b[p * stride + j] = seed >> 31 ? -x : x;
+        }
+    }
+    int ok = cob_sme_column_signs(b, stride, n, bits + 1);
+    for (size_t j = 0; j < padded; ++j) {
+        uint64_t expected = 0;
+        for (size_t p = 0; j < n && p < 48; ++p) {
+            if (signbit(b[p * stride + j]))
+                expected |= UINT64_C(1) << ((p % 4) * 12 + p / 4);
+        }
+        if (bits[j + 1] != expected) ok = 0;
+    }
+    if (bits[0] != UINT64_MAX || bits[padded + 1] != UINT64_MAX || !intact(b, 48 * stride)) ok = 0;
+    if (!ok) fprintf(stderr, "Sign mismatch at width %zu\n", n);
+    free(b - guard);
+    free(bits);
+    return ok;
+}
+
+enum gram_case { GRAM_MIXED, GRAM_BIASED, GRAM_NEAR, GRAM_LATE, GRAM_WITHIN };
+
+/* After a zero prefix, the dot of rows 0 and 1 adds 988 terms just
+   below one, then subtracts 988. A long FP32 sum can lose most of
+   the residual even though both the prefix and final dot are small. */
+static float gram_late_value(int i, int p)
+{
+    if (i >= 2) {
+        int x = i < 64 ? (43 * p + 17) % 509 - 256 : (79 * p + 41) % 503 - 249;
+        return p == 1 ? 0.f : x / 4096.f;
+    }
+    if (p < 384 || (p - 113) % 241 < 8 || (p >= 1214 && p < 1218) || (p >= 2427 && p < 2431))
+        return 0.f;
+    if (i == 0) return 1.f;
+    return p < 1408 ? 1.f - 0x1p-17f : -1.f;
+}
+
+/* Cancel within each 512-term block. A test of completed block
+   magnitudes alone cannot detect the loss in this residual. */
+static float gram_within_value(int i, int p)
+{
+    if (i >= 2) return gram_late_value(i, p) * .0625f;
+    if (p < 512 || p % 8 >= 6) return 0.f;
+    int d = p % 4;
+    if (i == 0) return 1.f - d * 0x1p-24f;
+    return p & 256 ? -1.f + (3 - d) * 0x1p-24f : 1.f - (64 - d) * 0x1p-24f;
+}
+
+static int check_gram(int m, int k, enum gram_case kind)
+{
+    const int lda = k + 3, ldb = m + 5, ldc = m + 7;
+    float *a = matrix(m * lda), *b = matrix(k * ldb), *c = matrix(m * ldc);
+    uint32_t seed = 17;
+    for (int i = 0; i < m; ++i) {
+        for (int p = 0; p < k; ++p) {
+            seed = 1664525u * seed + 1013904223u;
+            float u = (seed >> 9) * 0x1p-23f;
+            float x = kind == GRAM_BIASED ? .875f + .125f * u : .5f * (u - .5f);
+            if (kind == GRAM_LATE) x = gram_late_value(i, p);
+            if (kind == GRAM_WITHIN) x = gram_within_value(i, p);
+            a[i * lda + p] = b[p * ldb + i] = x;
+        }
+    }
+    if (kind == GRAM_NEAR) b[(k / 2 + 3) * ldb + m - 2] += .5f;
+    double *ref = calloc((size_t)m * m, sizeof(*ref));
+    if (!ref) exit(EXIT_FAILURE);
+    for (int i = 0; i < m; ++i)
+        for (int p = 0; p < k; ++p)
+            for (int j = 0; j < m; ++j) ref[i * m + j] += (double)a[i * lda + p] * b[p * ldb + j];
+
+    int ok = 1;
+    if (kind == GRAM_NEAR) {
+        /* A mismatch in the last partial row group must be found
+           before writing either triangle. The public call must use B. */
+        const size_t padded = (size_t)(m + 15) / 16 * 16;
+        double *sums = aligned_alloc(128, padded * sizeof(*sums));
+        if (!sums) exit(EXIT_FAILURE);
+        if (cob_sme_gram(m, k, a, lda, b, ldb, c, ldc, sums)) ok = 0;
+        free(sums);
+        for (int i = 0; i < m * ldc; ++i)
+            if (!isnan(c[i])) ok = 0;
+    }
+    cob_sgemm_rowmajor(m, m, k, a, lda, b, ldb, c, ldc);
+    for (int i = 0; i < m && ok; ++i) {
+        for (int j = 0; j < m; ++j) {
+            if (!(fabs(c[i * ldc + j] - ref[i * m + j]) <= .002)) {
+                fprintf(stderr, "Gram at (%d,%d) got %.9g, expected %.9g\n", i, j,
+                        c[i * ldc + j], ref[i * m + j]);
+                ok = 0;
+                break;
+            }
+        }
+        for (int j = m; j < ldc; ++j)
+            if (!isnan(c[i * ldc + j])) ok = 0;
+    }
+    ok &= intact(a, m * lda) && intact(b, k * ldb) && intact(c, m * ldc);
+    if (!ok) fprintf(stderr, "Gram case %d failed at M=N=%d, K=%d\n", kind, m, k);
+    free(ref);
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
 /* Exercise both fixed-point formats directly, then call the public
    entry point with a fresh copy of the output. The three possible row
    and column patterns cover the last active lane of every panel. */
@@ -401,6 +523,14 @@ int main(void)
         puts("Skipping Apple pipeline tests on a CPU without SME2.1");
         return EXIT_SUCCESS;
     }
+    const size_t widths[] = {1, 7, 15, 16, 17, 127, 513, 1023, 1024};
+    const size_t sign_cases = sizeof(widths) / sizeof(*widths);
+    for (size_t i = 0; i < sign_cases; ++i)
+        if (!check_signs(widths[i])) return EXIT_FAILURE;
+    if (!check_gram(131, 1031, GRAM_MIXED) || !check_gram(257, 513, GRAM_BIASED) ||
+        !check_gram(131, 1031, GRAM_NEAR) || !check_gram(128, 2432, GRAM_LATE) ||
+        !check_gram(128, 8192, GRAM_WITHIN))
+        return EXIT_FAILURE;
     size_t fixed = 0;
     for (int group = 2; group <= 4; group += 2) {
         const char *key = group == 4 ? "hw.optional.arm.SME_I8I32" : "hw.optional.arm.SME_I16I32";
@@ -613,6 +743,6 @@ int main(void)
         !check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 77 + fixed);
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 82 + fixed + sign_cases);
     return EXIT_SUCCESS;
 }

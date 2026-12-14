@@ -136,8 +136,16 @@ static inline int cob_sme_row_plateau(const float *row)
     float32x2_t mi = vmin_f32(vget_low_f32(low), vget_high_f32(low));
     float32x2_t ma = vmax_f32(vget_low_f32(high), vget_high_f32(high));
     uint32x2_t match = vand_u32(vcgtz_f32(ma), vcge_f32(mi, vmul_n_f32(ma, .9995f)));
-    return vmaxv_u32(match) != 0;
+    /* The first four terms can already show a run with occasional
+       zeros. Require three active terms to avoid treating padding as a
+       constant signal. */
+    const float top = vmaxvq_f32(a);
+    const uint32x4_t near = vcgeq_f32(a, vdupq_n_f32(top * .9995f));
+    const uint32x4_t zero = vceqzq_f32(a);
+    const int run = top > 0.f && 0u - vaddvq_u32(near) >= 3 && vminvq_u32(vorrq_u32(near, zero));
+    return run || vmaxv_u32(match) != 0;
 }
+
 static enum cob_sme_run cob_sme_row_run(const float *a, size_t lda, size_t m, size_t k)
 {
     const size_t count = k >= COB_SIGN_MIN ? COB_SIGN_RUN : COB_SHORT_RUN;
@@ -148,10 +156,25 @@ static enum cob_sme_run cob_sme_row_run(const float *a, size_t lda, size_t m, si
         if (cob_sme_row_repeat(row + 1) || cob_sme_row_repeat(row + k - 5))
             return COB_RUN_LOW_VARIATION;
         /* A long plateau can start after the first few terms and
-           cancel against a second one before the end. */
-        for (size_t p = COB_PROBE_START; p + 8 <= k; p += COB_PROBE_STEP)
-            if (cob_sme_row_repeat(row + p) || cob_sme_row_plateau(row + p))
-                return COB_RUN_LOW_VARIATION;
+           cancel against a second one before the end. First eliminate four-tuples that cannot be
+           repeats or plateaus. Two distinct magnitudes force a match
+           at lag one or two. A .9995 ratio at either parity spans less
+           than 16384 positive binary32 encodings, even across a power
+           of two. Confirm every possible hit with the original tests. */
+        uint32x4_t maybe = vdupq_n_u32(0);
+        for (size_t p = COB_PROBE_START; p + 8 <= k; p += COB_PROBE_STEP) {
+            const float32x4_t v = vabsq_f32(vld1q_f32(row + p));
+            const uint32x4_t x = vreinterpretq_u32_f32(v);
+            const uint32x4_t neighbor = vceqq_u32(x, vextq_u32(x, x, 1));
+            const uint32x4_t alternate = vabdq_u32(x, vextq_u32(x, x, 2));
+            const uint32x4_t close = vcltq_u32(alternate, vdupq_n_u32(16384));
+            maybe = vorrq_u32(maybe, vorrq_u32(close, neighbor));
+        }
+        if (vmaxvq_u32(maybe)) {
+            for (size_t p = COB_PROBE_START; p + 8 <= k; p += COB_PROBE_STEP)
+                if (cob_sme_row_repeat(row + p) || cob_sme_row_plateau(row + p))
+                    return COB_RUN_LOW_VARIATION;
+        }
         if (k >= 1024 && cob_sme_row_repeat(row + (k / 2) - 2)) return COB_RUN_LOW_VARIATION;
 
         float32x4_t bottom = vld1q_f32(row), top = bottom;
@@ -207,7 +230,25 @@ static inline uint32x4_t cob_sme_column_plateau(const float *col, size_t ldb, in
     float32x4_t x = vabsq_f32(cob_sme_peek(col, single));
     float32x4_t y = vabsq_f32(cob_sme_peek(col + ldb, single));
     float32x4_t a = x, b = y;
-    for (int q = 2; q < 8; q += 2) {
+    const float32x4_t z = vabsq_f32(cob_sme_peek(col + 2 * ldb, single));
+    const float32x4_t w = vabsq_f32(cob_sme_peek(col + 3 * ldb, single));
+    const float32x4_t peak = vmaxq_f32(vmaxq_f32(x, y), vmaxq_f32(z, w));
+    const float32x4_t edge = vmulq_n_f32(peak, .9995f);
+    const uint32x4_t n1 = vcgeq_f32(x, edge), n2 = vcgeq_f32(y, edge), n3 = vcgeq_f32(z, edge),
+                     n4 = vcgeq_f32(w, edge);
+    const uint32x4_t num =
+        vsubq_u32(vdupq_n_u32(0), vaddq_u32(vaddq_u32(n1, n2), vaddq_u32(n3, n4)));
+#define NEAR(A, N) vorrq_u32(vceqzq_f32(A), N)
+    const uint32x4_t masked =
+        vandq_u32(vandq_u32(NEAR(x, n1), NEAR(y, n2)), vandq_u32(NEAR(z, n3), NEAR(w, n4)));
+#undef NEAR
+    const uint32x4_t run =
+        vandq_u32(vcgtzq_f32(peak), vandq_u32(masked, vcgeq_u32(num, vdupq_n_u32(3))));
+    x = vminq_f32(x, z);
+    y = vminq_f32(y, w);
+    a = vmaxq_f32(a, z);
+    b = vmaxq_f32(b, w);
+    for (int q = 4; q < 8; q += 2) {
         float32x4_t c = vabsq_f32(cob_sme_peek(col + q * ldb, single));
         float32x4_t d = vabsq_f32(cob_sme_peek(col + (q + 1) * ldb, single));
         x = vminq_f32(x, c);
@@ -215,9 +256,11 @@ static inline uint32x4_t cob_sme_column_plateau(const float *col, size_t ldb, in
         y = vminq_f32(y, d);
         b = vmaxq_f32(b, d);
     }
-    return vorrq_u32(vandq_u32(vcgtzq_f32(a), vcgeq_f32(x, vmulq_n_f32(a, .9995f))),
-                     vandq_u32(vcgtzq_f32(b), vcgeq_f32(y, vmulq_n_f32(b, .9995f))));
+    return vorrq_u32(run,
+                     vorrq_u32(vandq_u32(vcgtzq_f32(a), vcgeq_f32(x, vmulq_n_f32(a, .9995f))),
+                               vandq_u32(vcgtzq_f32(b), vcgeq_f32(y, vmulq_n_f32(b, .9995f)))));
 }
+
 static inline enum cob_sme_run cob_sme_column_groups(const float *b, size_t ldb, size_t n, size_t k,
                                                      size_t step)
 {
@@ -230,10 +273,25 @@ static inline enum cob_sme_run cob_sme_column_groups(const float *b, size_t ldb,
         const float *col = b + (j + step <= n ? j : n - step);
         repeat = vorrq_u32(repeat, cob_sme_column_repeat(col + ldb, ldb, single));
         repeat = vorrq_u32(repeat, cob_sme_column_repeat(col + (k - 5) * ldb, ldb, single));
-        for (size_t p = COB_PROBE_START; p + 8 <= k; p += COB_PROBE_STEP)
-            repeat =
-                vorrq_u32(repeat, vorrq_u32(cob_sme_column_repeat(col + p * ldb, ldb, single),
-                                            cob_sme_column_plateau(col + p * ldb, ldb, single)));
+
+        /* Column form of the row filter. If x differs from both y
+           and w but there are only two magnitudes, y must equal w. */
+        uint32x4_t maybe = vdupq_n_u32(0);
+        for (size_t p = COB_PROBE_START; p + 8 <= k; p += COB_PROBE_STEP) {
+            const float *v = col + p * ldb;
+#define ABS_AT(J) vreinterpretq_u32_f32(vabsq_f32(cob_sme_peek(v + (J) * ldb, single)))
+            uint32x4_t x = ABS_AT(0), y = ABS_AT(1), z = ABS_AT(2), w = ABS_AT(3);
+#undef ABS_AT
+            uint32x4_t same = vorrq_u32(vceqq_u32(x, y), vceqq_u32(x, w));
+            uint32x4_t diff = vminq_u32(vabdq_u32(x, z), vabdq_u32(y, w));
+            maybe = vorrq_u32(maybe, vorrq_u32(same, vcltq_u32(diff, vdupq_n_u32(16384))));
+        }
+        if (vmaxvq_u32(maybe)) {
+            for (size_t p = COB_PROBE_START; p + 8 <= k; p += COB_PROBE_STEP)
+                repeat = vorrq_u32(repeat,
+                                   vorrq_u32(cob_sme_column_repeat(col + p * ldb, ldb, single),
+                                             cob_sme_column_plateau(col + p * ldb, ldb, single)));
+        }
         if (k >= 1024)
             repeat = vorrq_u32(repeat, cob_sme_column_repeat(col + (k / 2 - 2) * ldb, ldb, single));
 
@@ -323,6 +381,8 @@ static inline int cob_sme_over(const float *out, size_t count, float bound)
     return 0;
 }
 
+#include "cob_sme_signs.inc"
+
 /* Check the cheaper side first. A sign run by itself only needs shorter
    reductions. Low variation in either operand calls for wider sums if
    the other side is also suspect or the sampled dots are correlated. */
@@ -332,19 +392,25 @@ static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const flo
     /* Under the unit-input assumption a prefix of half-sized terms
        delays the first high-error additions in a linear FMA chain.
        Check every row of A or every column of B before skipping the scan. */
-    if (k >= COB_SME_DOT_SCAN && k < COB_SME_DOT_SCAN + 8 * 7) {
-        const size_t length = 16 * (1 + (k - COB_SME_DOT_SCAN) / 7);
-        /* Checking the matching prefix on either side suffices.
-           On a wide product the smaller operand has strided rows. */
-        if ((size_t)n > 2 * (size_t)m) {
+    if (k >= COB_SME_DOT_SCAN && k <= 408) {
+        /* See tools/apple-pairs/chains.py for the rounding bound at
+           every step. The comparison is strict against nextafter(.5, 1). */
+        const float bound = 0x1.000002p-1f;
+        const size_t length =
+            k < 354 ? 16 * (1 + (k - COB_SME_DOT_SCAN) / 7) : 128 + 16 * ((k - 354) / 6);
+        if ((size_t)n > 2 * (size_t)m || (m >= 32 && n > m && k >= 358)) {
             if (vmaxvq_f32(vabsq_f32(vld1q_f32(a))) <= .5f) {
-                int i = 0;
-                for (; i < m; ++i)
-                    if (cob_sme_over(a + (size_t)i * lda, length, 0x1.000002p-1f)) break;
-                if (i == m) return COB_DOTS_MIXED;
+                if (m >= 32 && k >= 358) {
+                    if (cob_sme_peak_below(a, m, length, lda, bound)) return COB_DOTS_MIXED;
+                } else {
+                    int i = 0;
+                    for (; i < m; ++i)
+                        if (cob_sme_over(a + (size_t)i * lda, length, bound)) break;
+                    if (i == m) return COB_DOTS_MIXED;
+                }
             }
         } else if (m >= 64 && n >= 64 && ldb == n && vmaxvq_f32(vabsq_f32(vld1q_f32(b))) <= .5f &&
-                   cob_sme_half_prefix(b, length * n)) {
+                   cob_sme_peak_below(b, 1, length * n, 0, bound)) {
             return COB_DOTS_MIXED;
         }
     }
@@ -352,6 +418,9 @@ static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const flo
     if (result == COB_DOTS_PARALLEL || result == COB_DOTS_SPARSE) return result;
     const int left = (m <= 2 && n > 1) || (size_t)n > 2 * (size_t)m;
     enum cob_sme_run x = left ? cob_sme_row_run(a, lda, m, k) : cob_sme_column_run(b, ldb, n, k);
+    if (k >= 512 && m >= 5 && n >= 16 && result == COB_DOTS_MIXED &&
+        cob_sign_pairs(m, n, k, a, lda, b, ldb))
+        return COB_DOTS_PARALLEL;
     if (!x && result == COB_DOTS_MIXED) return result;
     if (x == COB_RUN_LOW_VARIATION && result == COB_DOTS_COHERENT) return COB_DOTS_PARALLEL;
     enum cob_sme_run y = left ? cob_sme_column_run(b, ldb, n, k) : cob_sme_row_run(a, lda, m, k);
@@ -493,7 +562,12 @@ static void cob_sme_check_large(int m, int n, int k, const float *a, int lda, co
 {
     /* Typical magnitudes also rise with depth on mixed-sign inputs. */
     const float bound = k <= 16384 ? 256.f : (k <= 32768 ? 384.f : 512.f);
-    if (n == ldc && !cob_sme_over(c, (size_t)m * n, bound)) return;
+    if (n == ldc) {
+        const size_t count = (size_t)m * n;
+        if (count >= 1024 ? cob_sme_peak_below(c, 1, count, 0, bound)
+                          : !cob_sme_over(c, count, bound))
+            return;
+    }
     for (size_t i = 0; i < (size_t)m; i += 128) {
         const int rows = cob_min_i32(128, m - (int)i);
         for (size_t j = 0; j < (size_t)n; j += 256) {
@@ -564,4 +638,48 @@ static int cob_sme_fixed_candidate(int m, int n, int k, const float *a, int lda,
     int present = 0;
     size_t size = sizeof(present);
     return !sysctlbyname(feature, &present, &size, NULL, 0) && present;
+}
+
+extern int cob_sme_gram(size_t m, size_t k, const float *a, size_t lda, const float *b, size_t ldb,
+                        float *c, size_t ldc, double *sums);
+
+/* A sampled diagonal match can be a Gram product. Compare the entire
+   transpose before using symmetry. Biased and nearly constant rows
+   need wide products even away from the diagonal. */
+static int cob_sme_maybe_gram(int m, int n, int k, const float *a, int lda, const float *b, int ldb)
+{
+    return m == n && m >= 128 && k >= COB_SME_DOT_SCAN && k <= 65536 && a[0] == b[0] &&
+           a[lda] == b[1] && a[2] == b[(size_t)2 * ldb] &&
+           a[(size_t)(m - 1) * lda + k - 1] == b[(size_t)(k - 1) * ldb + m - 1];
+}
+
+static int cob_sme_gram_product(int rows, int k, const float *a, int lda, const float *b, int ldb,
+                                float *c, int ldc)
+{
+    const size_t count = rows;
+    const int half = rows / 2;
+    if (cob_sme_row_run(a, lda, count, k) != COB_RUN_NONE ||
+        (k >= 1024 && cob_sme_cycle(count, 0, a, lda, b, ldb)) ||
+        (k >= 4096 && cob_sign_gram(count, k, a, lda)) ||
+        cob_sme_sample_pattern(half, half, k, a, lda, b + (rows - half), ldb) != COB_DOTS_MIXED) {
+        int f64 = 0;
+        size_t size = sizeof(f64);
+        if (count < 256 || sysctlbyname("hw.optional.arm.FEAT_SME_F64F64", &f64, &size, NULL, 0) ||
+            !f64)
+            return 0;
+        return cob_sme_gram(count, k, a, lda, b, ldb, c, ldc, NULL);
+    }
+    /* Avoid a large side allocation if the packed operand cannot fit. */
+    if (count * k > (128u * 1024 * 1024) / sizeof(float)) return 0;
+    const size_t padded = (count + 15) / 16 * 16;
+    double *sums = aligned_alloc(128, padded * sizeof(*sums));
+    if (!sums) return 0;
+    const int ok = cob_sme_gram(count, k, a, lda, b, ldb, c, ldc, sums);
+    if (ok) {
+        /* Each 16-row block keeps even and odd norms in separate vectors. */
+        for (size_t i = 0; i < count; ++i)
+            c[i * ldc + i] = (float)sums[(i / 16) * 16 + (i % 16) / 2 + (i % 2) * 8];
+    }
+    free(sums);
+    return ok;
 }

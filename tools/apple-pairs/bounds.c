@@ -106,6 +106,43 @@ static void check_fixed_edges(int m, int n, int k)
     }
 }
 
+/* A real transpose with two incomplete row groups and a depth tail.
+   A small non-grid term bypasses the integer path. */
+static void check_gram_edges(int m, int k)
+{
+    double ref[13][13] = {{0}};
+    for (int left = 0; left < 2; ++left) {
+        struct storage a = allocate((size_t)m * k, left);
+        struct storage b = allocate((size_t)k * m, left);
+        struct storage c = allocate((size_t)m * m, left);
+        for (int p = 0; p < k; ++p) {
+            for (int i = 0; i < m; ++i) {
+                uint32_t v = (uint32_t)(p + 1) * 0x9e3779b9u + (uint32_t)(i % 13) * 0x85ebca6bu;
+                v = (v ^ (v >> 16)) * 0x7feb352du;
+                float x = ((int)(v >> 26) - 32) / 128.f;
+                if (!p) x += 0x1p-22f;
+                a.data[i * k + p] = b.data[p * m + i] = x;
+            }
+            if (!left)
+                for (int i = 0; i < 13; ++i)
+                    for (int j = 0; j < 13; ++j)
+                        ref[i][j] += (double)a.data[i * k + p] * b.data[p * m + j];
+        }
+        for (int i = 0; i < m * m; ++i) c.data[i] = NAN;
+        cob_sgemm_rowmajor(m, m, k, a.data, k, b.data, m, c.data, m);
+        for (int i = 0; i < m; ++i)
+            for (int j = 0; j < m; ++j)
+                if (!(fabs(c.data[i * m + j] - ref[i % 13][j % 13]) <= .002)) {
+                    fprintf(stderr, "Gram edge mismatch at %d x %d [%d,%d]\n", m, k, i, j);
+                    exit(EXIT_FAILURE);
+                }
+        release(a);
+        release(b);
+        release(c);
+        ++cases;
+    }
+}
+
 static void *boundaries(void *unused)
 {
     (void)unused;
@@ -149,12 +186,27 @@ static void *boundaries(void *unused)
         check(m, 1, 1536 - m % 65);
     }
     check(3072, 1, 1024);
-    for (int d = 0; d < 64; ++d)
-        check_fixed_edges(128 + d % 16, 128 + d, 512 + (d * 17) % 64);
-    /* The prefix scan must mask the final vector at all three lengths. */
+    for (int d = 0; d < 64; ++d) check_fixed_edges(128 + d % 16, 128 + d, 512 + (d * 17) % 64);
+    /* Mask the last vector for contiguous B and strided A prefixes. */
     check(65, 123, 302);
     check(65, 123, 320);
     check(65, 123, 357);
+    check(65, 123, 358);
+    check(65, 123, 408);
+    check(131, 109, 408);
+    for (int d = 0; d < 32; ++d) check_gram_edges(128 + d, 512 + d % 16);
+    check_gram_edges(515, 1031);
+    /* Both sides of the four-row-tile start, including the last
+       width, lockstep A transposes and an accumulating K slab. */
+    for (int d = 0; d <= 12; ++d) {
+        check(79 + d % 3, 256, 191 + d);
+        check(256 + d % 16, 256 + (17 * d) % 64, 192 + d);
+        check(515 + d % 16, 319, 2049 + d);
+    }
+    check(256, 255, 193);
+    check(256, 256, 193);
+    check(256, 257, 193);
+    check(516, 1043, 1024);
     /* Pipeline the short transpose into the final full row tile. */
     for (int h = 1; h <= 16; ++h) {
         check(16 + h, 99, 272 + h);

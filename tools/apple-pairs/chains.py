@@ -51,13 +51,13 @@ def main():
     # Each partial has a representable endpoint t - min(t, prefix)/2.
     # Rounding that endpoint up to an integer only enlarges the bound.
     costs = []
-    for k in range(302, 302 + 8 * 7):
-        prefix = 16 * (1 + (k - 302) // 7)
+    for k in range(302, 409):
+        prefix = 16 * (1 + (k - 302) // 7) if k < 354 else 128 + 16 * ((k - 354) // 6)
         cost = sum(error(t - min(t, prefix) // 2) for t in range(1, k + 1))
         if cost > budget:
             raise ValueError(f"{prefix} half-sized terms at K={k} exceed the budget")
         costs.append(cost)
-    print(f"Linear FMA with half-sized prefix, 302 <= K <= 357, "
+    print(f"Linear FMA with half-sized prefix, 302 <= K <= 408, "
           f"absolute error <= {float(max(costs))!r}")
     for rows, limit in ((64, 1088), (32, 1536), (16, 2048)):
         total = bound(rows, limit)
