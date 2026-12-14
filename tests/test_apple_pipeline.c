@@ -860,6 +860,11 @@ int main(void)
         {17, 63, 1152, 0, PERIODIC_GAPS},
         {45, 40, 1280, 3, PERIODIC_GAPS},
         {1027, 19, 1984, 1, NO_GAP},
+        /* A mixed initial sample can still require a wide sum after
+           the ordinary product, even with gaps and padded rows. */
+        {128, 191, 1535, 0, NO_GAP},
+        {513, 384, 1535, 1, LONG_GAP},
+        {513, 384, 1535, 1, PERIODIC_GAPS},
         /* Local and extended indices, saved column keys, the last slot
            of a full chunk and a short final chunk. */
         {256, 317, 1947, 3, NO_GAP},

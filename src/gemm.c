@@ -4289,7 +4289,8 @@ extern int cob_sgemm_sme_one_column(int m, int k, const float* a, int lda,
    same direction repeatedly, even in a classical product. This is a risk
    estimate, not a forward-error bound. */
 enum cob_dot_pattern {
-    COB_DOTS_MIXED, COB_DOTS_COHERENT, COB_DOTS_PARALLEL, COB_DOTS_SPARSE, COB_DOTS_LINES
+    COB_DOTS_MIXED, COB_DOTS_COHERENT, COB_DOTS_PARALLEL, COB_DOTS_SPARSE, COB_DOTS_LINES,
+    COB_DOTS_PENDING
 };
 
 /* On small vector products specializing the fixed sampling dimensions
@@ -4560,7 +4561,7 @@ const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const f
 #endif
     if (cob_sme_check_depth(n, k)) {
         if (k < COB_SME_COLUMN_SCAN && cob_sme_column_dots(m, n, k, n, n)) return "sme_column_dots";
-        const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, k, b, n);
+        const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, k, b, n, 0);
         cob_sme_fixed_format fmt;
         if (cob_sme_fixed_candidate(m, n, k, a, k, b, n, pattern, &fmt))
             return fmt.group == 4 ? "sme_int8_candidate" : "sme_int16_candidate";
@@ -4790,7 +4791,19 @@ void cob_sgemm_rowmajor_base(
                 cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);
             return;
         }
-        const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, lda, b, ldb);
+        /* For medium products the ordinary multiply brings the sign
+           and magnitude windows into cache. Keep fixed-point and Gram
+           candidates on their original path and finish both checks
+           before returning the result. */
+        const int defer = k >= 512 && k < 1536 && m >= 128 && n >= 128 && m <= 1536 &&
+                          n <= 1536 && !cob_sme_fixed_prefix(a, b) &&
+                          !cob_sme_maybe_gram(m, n, k, a, lda, b, ldb);
+        enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, lda, b, ldb, defer);
+        if (pattern == COB_DOTS_PENDING) {
+            cob_sgemm_ordinary(m, n, k, a, lda, b, ldb, c, ldc);
+            if (!cob_sme_risky_pairs(m, n, k, a, lda, b, ldb, COB_DOTS_MIXED)) return;
+            pattern = COB_DOTS_PARALLEL;
+        }
         cob_sme_fixed_format fmt;
         if (cob_sme_fixed_candidate(m, n, k, a, lda, b, ldb, pattern, &fmt) &&
             cob_sgemm_sme_fixed(m, n, k, a, lda, b, ldb, c, ldc, fmt.group, fmt.left, fmt.right))

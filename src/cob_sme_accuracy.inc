@@ -411,11 +411,25 @@ static inline int cob_sme_over(const float *out, size_t count, float bound)
 #include "cob_sme_signs.inc"
 #include "cob_sme_ratios.inc"
 
+static int cob_sme_risky_pairs(int m, int n, int k, const float *a, int lda, const float *b,
+                               int ldb, enum cob_dot_pattern result)
+{
+    /* The central sign window and the later magnitude probes are
+       independent. Interruptions can hide a signal in either one. */
+    if ((k >= COB_WINDOW_MIN || (k >= 512 && m >= 5 && n >= 16 && result == COB_DOTS_MIXED)) &&
+        cob_sign_pairs(m, n, k, a, lda, b, ldb))
+        return 1;
+    if (k >= 512 && n > 1 && cob_sme_pair_candidate(m, n, k, a, lda, b, ldb) &&
+        cob_ratio_pairs(m, n, k, a, lda, b, ldb))
+        return 1;
+    return 0;
+}
+
 /* Check the cheaper side first. A sign run by itself only needs shorter
    reductions. Low variation in either operand calls for wider sums if
    the other side is also suspect or the sampled dots are correlated. */
 static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const float *a, int lda,
-                                                  const float *b, int ldb)
+                                                  const float *b, int ldb, int defer)
 {
     /* Under the unit-input assumption a prefix of half-sized terms
        delays the first high-error additions in a linear FMA chain.
@@ -446,14 +460,10 @@ static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const flo
     if (result == COB_DOTS_PARALLEL || result == COB_DOTS_SPARSE) return result;
     const int left = (m <= 2 && n > 1) || (size_t)n > 2 * (size_t)m;
     enum cob_sme_run x = left ? cob_sme_row_run(a, lda, m, k) : cob_sme_column_run(b, ldb, n, k);
-    /* The central sign window and the later magnitude probes are
-       independent. Interruptions can hide a signal in either one. */
-    if ((k >= COB_WINDOW_MIN || (k >= 512 && m >= 5 && n >= 16 && result == COB_DOTS_MIXED)) &&
-        cob_sign_pairs(m, n, k, a, lda, b, ldb))
-        return COB_DOTS_PARALLEL;
-    if (k >= 512 && n > 1 && cob_sme_pair_candidate(m, n, k, a, lda, b, ldb) &&
-        cob_ratio_pairs(m, n, k, a, lda, b, ldb))
-        return COB_DOTS_PARALLEL;
+    /* With no run and an ordinary sample the pair checks are the
+       only remaining reason to request a wider sum. */
+    if (defer && !x && result == COB_DOTS_MIXED) return COB_DOTS_PENDING;
+    if (cob_sme_risky_pairs(m, n, k, a, lda, b, ldb, result)) return COB_DOTS_PARALLEL;
     if (!x && result == COB_DOTS_MIXED) return result;
     if (x == COB_RUN_LOW_VARIATION && result == COB_DOTS_COHERENT) return COB_DOTS_PARALLEL;
     enum cob_sme_run y = left ? cob_sme_column_run(b, ldb, n, k) : cob_sme_row_run(a, lda, m, k);
@@ -650,6 +660,15 @@ static float cob_sme_fixed_step(const float *matrix, size_t rows, size_t stride,
     return step;
 }
 
+/* A nonzero low fraction bit in either prefix already rules out
+   the integer path. Both operands must have at least four entries. */
+static inline int cob_sme_fixed_prefix(const float *a, const float *b)
+{
+    uint32x4_t bits =
+        vorrq_u32(vreinterpretq_u32_f32(vld1q_f32(a)), vreinterpretq_u32_f32(vld1q_f32(b)));
+    return vmaxvq_u32(vshlq_n_u32(bits, 16)) == 0;
+}
+
 static int cob_sme_fixed_candidate(int m, int n, int k, const float *a, int lda, const float *b,
                                    int ldb, enum cob_dot_pattern pattern, cob_sme_fixed_format *out)
 {
@@ -662,9 +681,7 @@ static int cob_sme_fixed_candidate(int m, int n, int k, const float *a, int lda,
     if (!widen && (size_t)m * n < 384 * ((size_t)m + n)) return 0;
     /* Any value with more than eight significant bits rules out this
        path. Make the ordinary full-precision case cheap to recognize. */
-    uint32x4_t bits =
-        vorrq_u32(vreinterpretq_u32_f32(vld1q_f32(a)), vreinterpretq_u32_f32(vld1q_f32(b)));
-    if (vmaxvq_u32(vshlq_n_u32(bits, 16))) return 0;
+    if (!cob_sme_fixed_prefix(a, b)) return 0;
     out->group = 4;
     out->left = cob_sme_fixed_step(a, m, lda, &out->group);
     if (out->left == 0.f) return 0;

@@ -58,26 +58,46 @@ static inline uint64_t cob_sign_row_bits(const float *x)
     return a;
 }
 
+/* Count differences outside the 48 central signs we already compared.
+   The 80 terms on the right can rule out a match on their own. */
+static inline unsigned cob_sign_changes(const float *a, const float *b, size_t ldb, size_t count)
+{
+    uint32x4_t miss = vdupq_n_u32(0);
+#pragma clang loop unroll_count(8)
+    for (size_t t = 0; t < count; t += 4) {
+        const float *row = b + t * ldb;
+        const float32x4_t y = {row[0], row[ldb], row[2 * ldb], row[3 * ldb]};
+        uint32x4_t changes =
+            veorq_u32(vreinterpretq_u32_f32(vld1q_f32(a + t)), vreinterpretq_u32_f32(y));
+        miss = vsraq_n_u32(miss, changes, 31);
+    }
+    return vaddvq_u32(miss);
+}
+
 static __attribute__((noinline)) int cob_sign_confirm(const float *a, const float *b, size_t ldb,
-                                                      int flipped)
+                                                      unsigned bits)
 {
     /* The hash starts at 3K/8. For K >= 512, the interval from
        64 terms before it to 128 terms after it is always in bounds. */
+    const int flipped = bits > COB_SIGN_SAMPLES / 2;
+    unsigned diff = bits + cob_sign_changes(a + COB_SIGN_SAMPLES, b + COB_SIGN_SAMPLES * ldb,
+                                           ldb, 128 - COB_SIGN_SAMPLES);
+    if ((flipped ? 128 - diff : diff) > 44) return 0;
     a -= 64;
     b -= 64 * ldb;
-    uint32x4_t miss = vdupq_n_u32(0);
+    diff += cob_sign_changes(a, b, ldb, 64);
+    if ((flipped ? 192 - diff : diff) > 44) return 0;
+
+    /* Only surviving pairs need the check for zero padding. */
     uint32x4_t active = vdupq_n_u32(0);
-#pragma clang loop unroll_count(16)
-    for (int p = 0; p < 192; p += 4) {
-        float32x4_t x = vld1q_f32(a + p);
-        const float *row = b + p * ldb;
-        float32x4_t y = {row[0], row[ldb], row[2 * ldb], row[3 * ldb]};
-        uint32x4_t changes = veorq_u32(vreinterpretq_u32_f32(x), vreinterpretq_u32_f32(y));
-        miss = vsraq_n_u32(miss, changes, 31);
+#pragma clang loop unroll_count(8)
+    for (size_t t = 0; t < 192; t += 4) {
+        const float *row = b + t * ldb;
+        const float32x4_t x = vld1q_f32(a + t);
+        const float32x4_t y = {row[0], row[ldb], row[2 * ldb], row[3 * ldb]};
         active = vsubq_u32(active, vandq_u32(vcgtzq_f32(vabsq_f32(x)), vcgtzq_f32(vabsq_f32(y))));
     }
-    int diff = (int)vaddvq_u32(miss);
-    return (flipped ? 192 - diff : diff) <= 44 && vaddvq_u32(active) >= 96;
+    return vaddvq_u32(active) >= 96;
 }
 
 static inline int cob_sign_match(const cob_sign_index *tab, uint64_t other, const float *a,
@@ -90,7 +110,7 @@ static inline int cob_sign_match(const cob_sign_index *tab, uint64_t other, cons
             const uint64_t diff = tab->rows[id - 1].bits ^ other;
             int bits = __builtin_popcountll(diff);
             if ((bits <= 12 || bits >= COB_SIGN_SAMPLES - 12) &&
-                cob_sign_confirm(a + (id - 1) * lda, b, ldb, bits > COB_SIGN_SAMPLES / 2))
+                cob_sign_confirm(a + (id - 1) * lda, b, ldb, bits))
                 return 1;
         }
     }
