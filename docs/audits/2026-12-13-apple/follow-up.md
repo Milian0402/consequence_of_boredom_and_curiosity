@@ -74,6 +74,14 @@ The clearest improvements came on very small products and those with few output 
 
 Of the 54 losses, 19 were to OpenBLAS, 14 to Accelerate, 12 to MaxMulSK, four to cached LIBXSMM, three to MpGEMM and two to Eigen. Using caller CPU time instead of elapsed time changed one decision. On 48 × 1088 × 1664, COB scored 0.9988× by elapsed time and 1.0002× by caller CPU time.
 
+### Following up on the large misses
+
+I forced the classical kernel on 21 large products using the same build as above. This isolates what happens when the output ends between 32-row or 32-column tiles. The previous rule allowed Strassen on those products once their harmonic mean reached 6144.
+
+On all 16 products where that rule applied, the classical kernel was faster. Its geometric mean advantage was **6.0%**. That includes both large misses in the new-dimensions check. The four fully aligned controls still favored Strassen, and one smaller product used the classical kernel either way. The revised dispatch keeps the aligned case.
+
+The [raw development trial](checks/ragged.csv.gz) pairs four rounds on each of two seeds. `v250` is `6617064`. `class` adds an early return of 1 in `cob_sme_ragged_output` when M, N and K each reach 2048. `op` and `maxmul` are OpenBLAS and MaxMulSK. The comparison uses the median paired ratio for each shape. These repeat measurements have no effect on the earlier win counts.
+
 ## Accuracy outside the ranking
 
 The largest absolute error for COB across the 90 timed shapes was 0.000280 or less. The [six additional suites](README.md#additional-accuracy-checks-on-the-follow-up-build) covered 326,807 deliberately varied products. In them, build `6617064` stayed below 0.002.

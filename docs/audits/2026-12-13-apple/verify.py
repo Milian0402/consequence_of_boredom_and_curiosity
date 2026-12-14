@@ -234,6 +234,29 @@ def without_development_matches(folder, group, expected):
     return len(kept)
 
 
+def ragged():
+    # A separate development comparison with the classical kernel forced.
+    rows = defaultdict(lambda: defaultdict(dict))
+    peers = {"class", "v250", "op", "maxmul"}
+    with gzip.open(ROOT / "checks/ragged.csv.gz", "rt") as source:
+        for r in csv.DictReader(source):
+            q = tuple(int(r[k]) for k in "mnk")
+            seed, step = int(r["seed"]), int(r["round"])
+            bucket = rows[q][seed, step]
+            check(seed in (19775, 29336) and 0 <= step < 4 and r["name"] in peers and
+                  r["name"] not in bucket and int(r["batch"]) == 1 and
+                  0 <= float(r["error"]) <= .002 and 0 < float(r["us"]), "ragged sample")
+            bucket[r["name"]] = float(r["us"])
+    scores = []
+    for (m, n, k), series in rows.items():
+        check(len(series) == 8 and all(t.keys() == peers for t in series.values()), "ragged pairs")
+        if (m | n) % 32 and 3*m*n*k >= 6144*(m*n + n*k + k*m):
+            scores.append(median(t["v250"] / t["class"] for t in series.values()))
+    check(len(rows) == 21 and len(scores) == 16 and min(scores) > 1, "ragged panel")
+    same(geo(scores), 1.06028611781, "ragged speed")
+    print(f"Classical on uneven outputs  {len(scores)}/16  {geo(scores):.5f}")
+
+
 def geometry():
     seeds = (39019, 40528, 48907, 51732)
     previous = {key(r)[1:] for p in PANELS for r in read(f"rank/{p}.csv")}
@@ -564,6 +587,7 @@ if __name__ == "__main__":
     print(sum(panel(p, "next") for p in PANELS[:3]), "follow-up batches")
     combined("next")
     initial_overlap()
+    ragged()
     print(geometry(), "geometry batches")
     accuracy("stress")
     accuracy("depths")

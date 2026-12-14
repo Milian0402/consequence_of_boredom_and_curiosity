@@ -4453,12 +4453,7 @@ static int cob_sme_compact_candidate(int m, int n, int k)
    store its live rows and columns directly. */
 static int cob_sme_ragged_output(int m, int n, int k)
 {
-    if (!((m | n) & 31) || m < 1536 || n < 1536 || k < 1536) return 0;
-    /* On large problems a single fused level amortizes predicated
-       packing and the final row, column and rank-one update. */
-    const double areas = (double)m*n + (double)m*k + (double)n*k;
-    return m < 4096 || n < 4096 || k < 4096 || m > 16384 || n > 16384 ||
-        k > 32768 || 3.0*m*n*k < 6144*areas;
+    return ((m | n) & 31) && m >= 1536 && n >= 1536 && k >= 1536;
 }
 
 /* Let the streaming kernel choose one or two levels. It accepts
