@@ -9,9 +9,11 @@
 #include <sys/sysctl.h>
 
 static int reject_at, attempts, failures;
+static size_t first_request;
 
-static int reject(void)
+static int reject(size_t size)
 {
+    if (!attempts) first_request = size;
     ++attempts;
     if (reject_at && (reject_at < 0 || reject_at == attempts)) {
         ++failures;
@@ -22,19 +24,19 @@ static int reject(void)
 
 void *test_aligned_alloc(size_t alignment, size_t size)
 {
-    return reject() ? NULL : aligned_alloc(alignment, size);
+    return reject(size) ? NULL : aligned_alloc(alignment, size);
 }
 
 int test_posix_memalign(void **ptr, size_t alignment, size_t size)
 {
-    return reject() ? ENOMEM : posix_memalign(ptr, alignment, size);
+    return reject(size) ? ENOMEM : posix_memalign(ptr, alignment, size);
 }
 
-enum input { SEPARATE, SPARSE, REPEATED, POSITIVE };
+enum input { SEPARATE, SPARSE, REPEATED, POSITIVE, DOTS };
 
 static int product(int m, int n, int k, enum input kind, int fail)
 {
-    int lda = k + 1, ldb = n + 3, ldc = n + 5;
+    int lda = k + 1, ldb = kind == DOTS ? n : n + 3, ldc = kind == DOTS ? n : n + 5;
     float *a = malloc((size_t)m * lda * sizeof(*a));
     float *b = malloc((size_t)k * ldb * sizeof(*b));
     float *c = malloc((size_t)m * ldc * sizeof(*c));
@@ -49,8 +51,12 @@ static int product(int m, int n, int k, enum input kind, int fail)
             x = p < k / 2 ? 0x1p-15f : 1;
             y = p < k / 2;
         } else if (kind == POSITIVE) {
-            x = p % 2 ? .25f : .875f;
-            y = p % 2 ? 1 : .125f;
+            /* The inputs are biased but have many distinct levels. */
+            x = (p % 2 ? .25f : .875f) + (p % 149) / 8192.f;
+            y = (p % 2 ? 1 : .125f) - (p % 151) / 8192.f;
+        } else if (kind == DOTS) {
+            x = ((p * 73 + p / 71) % 127 - 63) / 64.f;
+            y = ((p * 47 + p / 17) % 113 - 56) / 64.f;
         }
         for (int i = 0; i < m; ++i) a[(size_t)i * lda + p] = x;
         for (int j = 0; j < ldb; ++j)
@@ -82,6 +88,12 @@ static int product(int m, int n, int k, enum input kind, int fail)
     free(a);
     free(b);
     free(c);
+    if (kind == DOTS &&
+        (attempts != 1 || first_request != (size_t)n * ((k + 15) & ~15) * sizeof(float))) {
+        fprintf(stderr, "Expected a single packing allocation, saw %d, first %zu bytes\n", attempts,
+                first_request);
+        return 0;
+    }
     return bad == 0 && (!fail || failures);
 }
 
@@ -100,5 +112,8 @@ int main(void)
     ok &= product(17, 64, 511, REPEATED, 0);
     ok &= product(19, 129, 4096, REPEATED, -1);
     ok &= product(512, 1533, 9216, POSITIVE, 3);
+    /* A failed deinterleave buffer must fall back to the strided
+       narrow kernel. All these dots are exactly representable. */
+    for (int n = 2; n <= 4; ++n) ok &= product(37, n, 1279, DOTS, -1);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

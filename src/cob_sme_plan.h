@@ -30,6 +30,35 @@ enum cob_sme_plan {
     COB_SME_PACKED
 };
 
+/* Below this threshold the one-column kernel limits each partial
+   sum directly. At and above it the caller checks the input first. */
+enum { COB_SME_COLUMN_SCAN = 4096 };
+
+/* One group of 64 partial sums per output. Deinterleaving B
+   and writing the result in row order both require compact strides. */
+static inline int cob_sme_column_dots(int m, int n, int k, int ldb, int ldc)
+{
+    return m >= 17 && n >= 2 && n <= 4 && ldb == n && ldc == n && k >= (n == 4 ? 384 : 192);
+}
+
+/* A tall product can reuse the same B slab across hundreds of tiles.
+   Keep the packed operand within 8 MiB even at the full depth limit. */
+static inline int cob_sme_tall_panel(int m, int n, int k)
+{
+    return m >= 512 && n >= 128 && k > 768 && (n <= 512 || (m >= 1024 && n <= 1024 && k > 2048));
+}
+
+/* The shorter groups keep all row tiles busy even at low heights,
+   or when the output ends between full 256-column groups. */
+static inline int cob_sme_strip_width(int m, int n, int k)
+{
+    if (m >= 49 && m <= 224 && n >= 256 && n % 256 && k >= 3072 &&
+        (n <= 2048 || (!(n % 64) && n <= 4096)))
+        return 64;
+    if (m >= 33 && m <= 96 && n > 2304 && n % 512 && k >= 192) return 128;
+    return 256;
+}
+
 static inline enum cob_sme_plan cob_sme_classical_plan(int m, int n, int k, int ldb, int max_depth)
 {
     /* On a wide, shallow product, packing a wider stripe once avoids
@@ -38,10 +67,12 @@ static inline enum cob_sme_plan cob_sme_classical_plan(int m, int n, int k, int 
         (n >= 3072 || (m >= 256 && n >= 1536 && (size_t)n * k >= 128 * 1024)))
         return COB_SME_RESIDENT;
     if (m >= 17 && n < 64) return COB_SME_NARROW;
+    if (cob_sme_tall_panel(m, n, k)) return COB_SME_RESIDENT;
     /* The direct transpose holds 768 depth elements. On uneven wide
        panels the second pass over C costs more than packing B once. */
     if (m >= 256 && n > 512 && n <= 2304 && n % 64 && k > 768 && k <= 1152 && k <= max_depth)
         return COB_SME_RESIDENT;
+    if (cob_sme_strip_width(m, n, k) < 256) return COB_SME_COLUMNS;
     /* Avoid repeated strided reads of B once the panel outgrows L2
        or its row stride maps the same columns to too few cache sets. */
     if (m >= 17 &&
@@ -60,6 +91,9 @@ static inline enum cob_sme_plan cob_sme_classical_plan(int m, int n, int k, int 
     if (m >= 32 && n >= 128 && k >= 128 && k <= max_depth && (m >= 256 || n <= 3 * m) &&
         (n <= 2048 || (m >= 1024 && k >= 1024)))
         return COB_SME_RESIDENT;
+    /* Reuse a complete slab of A for a wide sequence of B tiles,
+       even when several slabs are needed to cover the reduction. */
+    if (m > 512 && m <= 2048 && n >= 2304 && k > max_depth) return COB_SME_COLUMNS;
     if (m >= 17 && m <= 512 && n >= 256 && k >= 64 && (m < 256 || n >= 2 * m))
         return COB_SME_COLUMNS;
     if (m >= 256 && n >= 128 && k >= 128) return COB_SME_ROWS;

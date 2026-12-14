@@ -5,6 +5,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -12,7 +13,8 @@
 extern int cob_sgemm_sme_fused_tiles(int, int, int, const float *, int, const float *, int, float *,
                                      int);
 
-enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC, NEAR_ONE, SEPARATE, SWAPPED, BANDS, SPLIT_ROWS };
+enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC, NEAR_ONE, SEPARATE, SWAPPED, BANDS,
+               SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN };
 
 enum { rows = 17, cols = 19, guard = 29 };
 
@@ -40,6 +42,30 @@ static float value(int i, int p, int positive)
 static float operand(enum fixture kind, int index, int p, int k, int right)
 {
     switch (kind) {
+    case MIXED: {
+        /* Use many distinct magnitudes on the left. Otherwise the input
+           check for repeats can route every long case to the wide sum.
+           Integer numerators stay below 2^24 even at the largest depth. */
+        uint32_t key = (unsigned)p * 0x9e3779b9u + (unsigned)index * 0x85ebca6bu;
+        if (right) key ^= 0x3c6ef372u;
+        uint32_t v = (key ^ (key >> 16)) * 0x7feb352du;
+        int sign = (v >> 31) ? -1 : 1;
+        return right ? sign * .5f : sign * (1 + (p * 199 + index * 47) % 509) / 1024.f;
+    }
+    case COLUMN:
+        if (!right) return 1.f;
+        return index == 0 ? 1.f - 0x1p-17f : 0.f;
+    case PREFIX: {
+        const int stop = k < 1024 ? 513 : 768;
+        if (!right) return p < stop ? 1.f : 0.f;
+        return p < stop ? 1.f - 0x1p-17f : .9375f + (p - stop) * 0x1p-18f;
+    }
+    case PULSES:
+        if (!right) return 1.f;
+        return p % 5 == 0 ? .9998f : .00182f;
+    case SIGNED_PULSES:
+        if (!right) return p < k / 2 ? 1.f : -1.f;
+        return p % 7 == 0 ? .9399f : .00087f;
     case NEAR_ONE:
         return right ? (k > 1024 ? 1.f - 0x1p-19f : 1.f - 0x1p-17f) : 1.f;
     case SEPARATE:
@@ -74,7 +100,7 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
             a[(size_t)i * lda + p] = operand(kind, i % rows, p, k, 0);
     for (int p = 0; p < k; ++p)
         for (int j = 0; j < n; ++j)
-            b[(size_t)p * ldb + j] = operand(kind, j % cols, p, k, 1);
+            b[(size_t)p * ldb + j] = operand(kind, kind == COLUMN ? j : j % cols, p, k, 1);
     memcpy(a0, a, na * sizeof(*a));
     memcpy(b0, b, nb * sizeof(*b));
     for (int i = 0; i < rows && i < m; ++i)
@@ -97,10 +123,10 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
         for (int i = 0; i < m && ok; ++i) {
             for (int j = 0; j < n && ok; ++j) {
                 float actual = c[(size_t)i * ldc + j];
-                double expected = ref[i % rows][j % cols];
-                if (kind == PERIODIC || kind == NEAR_ONE || kind == BANDS
-                        ? !(fabs(actual - expected) <= .002)
-                        : actual != (float)expected) {
+                double expected = kind == COLUMN && j > 0 ? 0. : ref[i % rows][j % cols];
+                int approximate = kind == PERIODIC || kind == NEAR_ONE || kind == BANDS ||
+                                  kind == PULSES || kind == SIGNED_PULSES;
+                if (approximate ? !(fabs(actual - expected) <= .002) : actual != (float)expected) {
                     fprintf(stderr, "at (%d,%d) got %g, expected %g\n", i, j, actual, expected);
                     ok = 0;
                 }
@@ -244,7 +270,47 @@ int main(void)
         {256, 512, 512},   {257, 513, 1023},   {257, 514, 1024},  {320, 257, 159},
         {511, 1025, 65},   {512, 1024, 127},   {513, 577, 161},   {576, 513, 137},
         {640, 1024, 256},  {320, 768, 2049},   {321, 129, 4097},  {256, 256, 4096},
-        {273, 513, 2079},  {512, 512, 512}};
+        {273, 513, 2079},  {512, 512, 512},
+        /* Compact and padded matrix products straddling a full ZA tile. */
+        {32, 32, 16},       {32, 32, 17},       {32, 32, 23},       {32, 32, 28},
+        {32, 32, 32},       {32, 32, 33},       {32, 32, 47},       {32, 32, 48},
+        /* Overlap the last complete rows or columns without reading padding. */
+        {4, 4, 1},          {5, 6, 9},          {6, 13, 6},         {9, 11, 7},
+        {4, 7, 33},         {10, 7, 12},        {13, 4, 28},        {13, 15, 3},
+        {15, 17, 5},        {16, 46, 1},        {31, 33, 2},        {7, 59, 3},
+        /* One to three rows below a whole direct panel. */
+        {17, 127, 383},     {18, 128, 767},     {19, 449, 769},     {20, 511, 171},
+        {17, 1117, 219},    {33, 241, 391},     {34, 435, 201},     {35, 1771, 1075},
+        {49, 1127, 1031},   {50, 2019, 1152},   {51, 253, 1153},    {67, 453, 601},
+        {17, 1, 1537},      {33, 1, 2816},      {64, 1, 3072},      {171, 1, 3073},
+        {14, 1, 4009},      {16, 1, 4095},      {32, 1, 4096},      {35, 1, 4097},
+        /* Alternating A slabs, pending B groups, short and masked tails. */
+        {49, 257, 3072},    {63, 320, 4097},    {65, 319, 3501},    {72, 449, 4096},
+        {96, 641, 3281},    {112, 448, 4547},   {123, 353, 5196},   {144, 1472, 4001},
+        {192, 2112, 3072},  {223, 729, 3145},   {224, 2047, 5135},  {225, 2240, 3986},
+        {33, 2305, 192},    {42, 2817, 265},    {48, 2580, 2048},   {49, 4095, 2231},
+        {59, 2306, 2161},   {63, 4096, 513},    {67, 2880, 3301},   {97, 3329, 2127},
+        {128, 1280, 2061},  {191, 1024, 2115},  {333, 1001, 4101},  {512, 2048, 3075},
+        /* A shared vector across four rows, varying the runtime pitch. */
+        {16, 1, 65},        {16, 1, 192},       {47, 1, 255},       {48, 1, 257},
+        {64, 1, 511},       {32, 1, 1024},      {96, 1, 1281},      {33, 1, 2047},
+        {129, 1, 4095},     {1024, 1, 4097},    {19, 2, 191},       {20, 2, 192},
+        {31, 2, 193},       {49, 3, 259},       {48, 4, 383},       {65, 4, 384},
+        {151, 2, 4094},     {131, 3, 4099},     {521, 4, 4333},     {643, 2, 8371},
+        {5, 3913, 1253},    {6, 3507, 1501},    {7, 4097, 1641},    {8, 2361, 2543},
+        /* Balanced depth slices, complete and incomplete 64-column tiles. */
+        {511, 171, 769},    {512, 128, 769},    {513, 195, 2051},   {539, 321, 4097},
+        {525, 512, 3613},   {1031, 513, 1536},  {1024, 1024, 4099}, {1025, 996, 2191},
+        {513, 2304, 2049},  {765, 2369, 4147},  {1536, 2350, 3137}, {2051, 2317, 2059},
+        /* Contiguous and strided dot products, including a partial tile,
+           the stack/heap transition and a clipped second depth slab. */
+        {17, 2, 63},        {17, 2, 64},        {18, 3, 67},        {19, 4, 126},
+        {23, 2, 1024},      {24, 2, 1025},      {32, 3, 657},       {31, 4, 513},
+        {45, 2, 4095},      {41, 3, 4096},      {47, 4, 4097},      {519, 3, 8201},
+        /* Partial vector groups and repeated depth panels. */
+        {1, 511, 4151},     {2, 512, 8191},     {3, 514, 8193},     {4, 769, 12289},
+        {1, 8193, 1023},    {2, 8391, 1665},    {3, 2819, 6145},    {4, 1409, 4096},
+    };
     const size_t count = sizeof(cases) / sizeof(*cases);
     for (size_t i = 0; i < count; ++i)
         for (int pad = 0; pad <= 1; ++pad)
@@ -259,6 +325,18 @@ int main(void)
     /* The former lower bound skipped these nearly constant sums. */
     if (!check(17, 64, 511, 1, NEAR_ONE) || !check(5, 37, 447, 0, NEAR_ONE) ||
         !check(256, 1, 4095, 0, NEAR_ONE))
+        return EXIT_FAILURE;
+    /* Repeated small terms can round in the same direction between
+       large terms, even as the two halves of a dot cancel. */
+    if (!check(4, 192, 8192, 0, PULSES) || !check(3, 384, 6143, 1, PULSES) ||
+        !check(257, 4, 32640, 0, PULSES) || !check(32, 1, 4095, 0, SIGNED_PULSES) ||
+        !check(1, 131, 32571, 1, SIGNED_PULSES))
+        return EXIT_FAILURE;
+    /* The sampled columns can all be empty. A nearly disjoint input
+       may still add hundreds of terms close to one. */
+    if (!check(1, 128, 16384, 0, PREFIX) || !check(2, 128, 16384, 1, COLUMN) ||
+        !check(6, 12, 32768, 0, COLUMN) || !check(17, 12, 4096, 1, COLUMN) ||
+        !check(17, 128, 8192, 0, PREFIX) || !check(8, 193, 769, 1, PREFIX))
         return EXIT_FAILURE;
     /* Multiple output chunks in each direction and a short final K slice. */
     if (!check(513, 129, 8195, 1, POSITIVE) || !check(17, 1025, 24577, 1, POSITIVE))
@@ -285,6 +363,6 @@ int main(void)
         !check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n", count * 2 + 33);
+    printf("Apple pipeline passed %zu cases\n", count * 2 + 44);
     return EXIT_SUCCESS;
 }

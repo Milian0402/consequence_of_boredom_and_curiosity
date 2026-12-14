@@ -3,6 +3,7 @@
 #include "cob_gemm.h"
 #include <math.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -36,10 +37,15 @@ static void release(struct storage s)
     }
 }
 
-/* Dyadic inputs keep each dot exact in both FP32 and FP64. */
+/* Vary A's magnitudes to exercise ordinary kernels even when long
+   reductions check for repeated values. B has sign changes. With
+   511 * max(K) < 2^24, all partial sums are exact in FP32. */
 static float sample(int i, int d)
 {
-    return (float)((d * (i + 1) + d / 11 + i * 13 + 19) % 31 - 15) / 32.f;
+    uint32_t v = (unsigned)d * 0x9e3779b9u + (unsigned)i * 0x85ebca6bu;
+    v = (v ^ (v >> 16)) * 0x7feb352du;
+    int sign = (v >> 31) ? -1 : 1;
+    return i < 5 ? sign * (1 + (d * 199 + i * 47) % 511) / 1024.f : sign * .5f;
 }
 
 static int cases;
@@ -89,8 +95,37 @@ static void *boundaries(void *unused)
         }
     for (int m = 1; m <= 16; ++m)
         for (int n = 63; n <= 257; n += 32) check(m, n, 513 + (m * 347 + n) % 1537);
-    check(32, 32, 32);
+    /* Exercise every short final strip and both sides of the dot
+       panel and full accumulator boundaries. */
+    for (int n = 33; n <= 64; ++n)
+        for (int k = 1; k <= 6; ++k)
+            check(1 + (n * 7 + k * 13) % 64, n, k);
+    check(16, 46, 1);
+    for (int k = 16; k <= 48; ++k) check(32, 32, k);
+    for (int n = 2; n <= 8; ++n) {
+        check(31, n, 2048 / n);
+        check(49, n, 2048 / n + 1);
+        check(35, n, 4096 + n);
+    }
+    for (int m = 1; m <= 8; ++m) {
+        check(m, 513, 6145);
+        check(m, 257, 16391);
+    }
+    check(65, 487, 12347);
+    check(113, 715, 2059);
+    check(97, 323, 3072);
+    check(128, 3072, 513);
+    check(515, 235, 2063);
+    check(1041, 567, 2561);
+    check(533, 2317, 2053);
     check(112, 448, 24448);
+    /* The vector tail and direct transpose share a streaming region. */
+    for (int m = 17; m <= 20; ++m) {
+        check(m, 128, 767);
+        check(m + 16, 1117, 219);
+        check(m + 32, 1521, 1025);
+    }
+    check(37, 2323, 285);
     check(75, 387, 1301);
     check(177, 268, 2371);
     return NULL;

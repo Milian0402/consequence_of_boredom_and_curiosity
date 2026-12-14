@@ -4222,8 +4222,13 @@ extern int cob_sgemm_sme_one_column(int m, int k, const float* a, int lda,
    estimate, not a forward-error bound. */
 enum cob_dot_pattern { COB_DOTS_MIXED, COB_DOTS_COHERENT, COB_DOTS_PARALLEL, COB_DOTS_SPARSE };
 
-static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a, int lda,
-    const float* b, int ldb, int lines, int depths, int check_depth)
+/* On small vector products specializing the fixed sampling dimensions
+   saves a substantial part of the call. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline enum cob_dot_pattern cob_sample_dots(int m, int n, int k,
+    const float* a, int lda, const float* b, int ldb, int lines, int depths, int check_depth)
 {
     if (m < 1 || n < 1 || k < depths) return COB_DOTS_MIXED;
     const int rows = cob_min_i32(m, lines), cols = cob_min_i32(n, lines);
@@ -4232,6 +4237,12 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
        Apple depth check, pick one position within each equal stratum.
        The HK15 check keeps its midpoint rule. */
     int picks[64];
+    /* Alternating magnitudes can accumulate the same rounding error even
+       when the cosine is small. Track repeats amongst the previous two
+       samples. Ignore zeros and leave the HK15 midpoint test unchanged. */
+    const int check_repeats = check_depth && k >= 512;
+    int repeats_b[16] = {0};
+    double previous_b[16] = {0}, previous2_b[16] = {0};
     double rhs[64][16], norm_b[16] = {0}, abs_b[16] = {0};
     for (int t = 0; t < depths; ++t) {
         const uint32_t mix = (t + 1u) * UINT32_C(0x9e3779b9);
@@ -4244,21 +4255,38 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
             const double y = b[(size_t)p*ldb+col];
             rhs[t][j] = y;
             norm_b[j] += y*y;
+            if (check_repeats) {
+                const double magnitude = __builtin_fabs(y);
+                repeats_b[j] += magnitude > 0 &&
+                    (magnitude == previous_b[j] || magnitude == previous2_b[j]);
+                previous2_b[j] = previous_b[j];
+                previous_b[j] = magnitude;
+            }
             if (check_depth && depths == 64) abs_b[j] += __builtin_fabs(y);
         }
     }
-    int hits = 0, parallel = 0, aligned = 0, empty = 0;
+    int hits = 0, parallel = 0, aligned = 0, sparse_rows = 0;
     /* Look for cancellation between regions of a large product. */
-    const int inspect = check_depth && depths == 64 && m >= 768 && n >= 768;
+    const int inspect = check_depth && depths == 64 &&
+        ((m >= 768 && n >= 768) || (m <= 4 && n >= 128 && k >= 4096));
     int disjoint = 0, biased = 0;
     for (int i = 0; i < rows; ++i) {
         double previous[16] = {0}, block_sum[16] = {0};
         const int row = (int)((size_t)(2*i+1)*m/(2*rows));
         const float* lhs = a+(size_t)row*lda;
+        double previous_a = 0., previous2_a = 0.;
+        int repeats_a = 0;
         double dot[16] = {0}, overlap[16] = {0}, abs_a = 0., norm_a = 0.;
         for (int t = 0; t < depths; ++t) {
             const double x = lhs[picks[t]];
             norm_a += x*x;
+            if (check_repeats) {
+                const double magnitude = __builtin_fabs(x);
+                repeats_a += magnitude > 0 &&
+                    (magnitude == previous_a || magnitude == previous2_a);
+                previous2_a = previous_a;
+                previous_a = magnitude;
+            }
             if (check_depth && depths == 64) abs_a += __builtin_fabs(x);
             for (int j = 0; j < cols; ++j) dot[j] += x*rhs[t][j];
             if (inspect) {
@@ -4272,7 +4300,10 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
                 }
             }
         }
-        empty += norm_a == 0.;
+        /* A short active prefix may dominate the entire product. The
+           squared L1/L2 ratio estimates how many samples carry weight. */
+        sparse_rows += norm_a == 0. || (check_depth && depths == 64 &&
+            abs_a*abs_a <= 0.20*depths*norm_a);
         for (int j = 0; j < cols; ++j) {
             const double sq = dot[j]*dot[j], norms = norm_a*norm_b[j];
             /* A and B can put almost all their weight on different
@@ -4291,25 +4322,30 @@ static enum cob_dot_pattern cob_sample_dots(int m, int n, int k, const float* a,
                The absolute sums are zero outside the long Apple check. */
             const int uniform = abs_a*abs_a > 0.92*depths*norm_a &&
                 abs_b[j]*abs_b[j] > 0.92*depths*norm_b[j];
-            if ((sq > 0.81*norms || uniform) && ++parallel == required)
+            const int repeated = repeats_a >= 2 && repeats_b[j] >= 2;
+            if ((sq > 0.81*norms || uniform || repeated) && ++parallel == required)
                 return COB_DOTS_PARALLEL;
         }
     }
-    /* Check for parallel rows first. A disjoint region can coexist
-       with rows that need more precision than short FP32 panels. */
+    /* A disjoint region may still contain contributions of one sign
+       at full scale over a short portion of the reduction. */
     if (disjoint >= required) return COB_DOTS_SPARSE;
     /* Mostly empty matrices can have isolated entries on radically
-       different scales. Avoid mixing quadrants and shorten the sums. */
-    if (check_depth && m >= 17 && n > 1) {
-        int empty_cols = 0;
-        for (int j = 0; j < cols; ++j) empty_cols += norm_b[j] == 0.;
-        if (empty * 2 >= rows || empty_cols * 2 >= cols) return COB_DOTS_SPARSE;
+       different scales. Sampled zeros tell us little about the other
+       rows and columns. Use the same wider sums on either orientation. */
+    if (check_depth) {
+        int sparse_cols = 0;
+        for (int j = 0; j < cols; ++j)
+            sparse_cols += norm_b[j] == 0. || (depths == 64 &&
+                abs_b[j]*abs_b[j] <= 0.20*depths*norm_b[j]);
+        if (sparse_rows * 2 >= rows || sparse_cols * 2 >= cols) return COB_DOTS_SPARSE;
     }
     if (inspect && biased*8 >= rows*cols) return COB_DOTS_COHERENT;
     /* With many terms even moderate correlation can bias an entire
        tile. Vector products have few independent samples, so use
        shorter reductions unconditionally at the longest depths. */
-    if (check_depth && k >= 2048 && (aligned*4 >= rows*cols || (m < 5 && k >= 4096)))
+    const int long_vector = m <= 4 && k >= 4096 && (n < 128 || k > 32768);
+    if (check_depth && k >= 2048 && (aligned*4 >= rows*cols || long_vector))
         return COB_DOTS_COHERENT;
     return hits >= required ? COB_DOTS_COHERENT : COB_DOTS_MIXED;
 }
@@ -4325,11 +4361,11 @@ extern int cob_sgemm_sme_wide(int m, int n, int k, const float* a, int lda,
     const float* b, int ldb, float* c, int ldc);
 
 /* Repeated terms close to one can exceed the absolute error target
-   even before 512 additions. The one-column kernel reduces 64 partial
-   sums, so its per-lane chains only become long at greater depth. */
+   even before 512 additions. The one-column kernel already splits
+   shorter products into 64 chains of at most 24 terms per slab. */
 static int cob_sme_check_depth(int n, int k)
 {
-    return k >= (n == 1 ? 1536 : 320);
+    return k >= (n == 1 ? COB_SME_COLUMN_SCAN : 320);
 }
 
 static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const float *a, int lda,
@@ -4340,8 +4376,10 @@ static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const flo
     if (k < 1536)
         return cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 16, 1);
     /* Retain the depth coverage on small outputs but sample fewer
-       row/column pairs to bound setup relative to the product. */
-    if (m < 16 || n < 64 || (size_t)m*n <= 65536)
+       row/column pairs to bound setup relative to the product. Use all
+       sixteen columns for the long vector kernels that inspect blocks. */
+    const int wide_vector = m <= 4 && n >= 128 && k >= 4096;
+    if (!wide_vector && (m < 16 || n < 64 || (size_t)m*n <= 65536))
         return cob_sample_dots(m, n, k, a, lda, b, ldb, 4, 64, 1);
     return cob_sample_dots(m, n, k, a, lda, b, ldb, 16, 64, 1);
 }
@@ -4376,20 +4414,21 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
 {
     const enum cob_dot_pattern pattern = cob_sme_input_pattern(m, n, k, a, lda, b, ldb);
     if (pattern == COB_DOTS_MIXED) return 0;
-    if (pattern == COB_DOTS_PARALLEL) {
+    const int widen = pattern == COB_DOTS_PARALLEL || pattern == COB_DOTS_SPARSE;
+    if (widen) {
         int f64 = 0;
         size_t size = sizeof(f64);
         if (!sysctlbyname("hw.optional.arm.FEAT_SME_F64F64", &f64, &size, NULL, 0) && f64 &&
             cob_sgemm_sme_wide(m, n, k, a, lda, b, ldb, c, ldc)) return 1;
-    } else if (pattern == COB_DOTS_SPARSE || (k <= 8192 && m > 16 && n > 1)) {
-        if (k <= 512 && pattern != COB_DOTS_SPARSE) return 0;
+    } else if (k <= 8192 && m > 16 && n > 1) {
+        if (k <= 512) return 0;
         return cob_sgemm_sme_classical(m, n, k, a, lda, b, ldb, c, ldc, 512) ||
             cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);
     }
 
     const int mc = cob_min_i32(m, 512), nc = cob_min_i32(n, 1024);
     /* The one-column kernel already spreads its additions across 64 lanes. */
-    const int kc = pattern == COB_DOTS_PARALLEL ? 8 :
+    const int kc = widen ? 8 :
         (n == 1 ? 1024 : (k >= 16384 ? 128 : 512));
     double *sum = cob_aligned_alloc(128, (size_t)mc * nc * sizeof(*sum));
     if (!sum) return cob_sme_without_workspace(m, n, k, a, lda, b, ldb, c, ldc);
@@ -4427,44 +4466,7 @@ static int cob_sme_coherent_product(int m, int n, int k, const float *a, int lda
     return 1;
 }
 
-/* An 8 x 8 NEON tile holds all sixteen accumulators in registers.
-   Load four consecutive depth entries per row so each element of A
-   can be selected by lane. This avoids entering streaming mode for
-   small products whose setup can cost more than the arithmetic. */
-static int cob_neon_tiny_shape(int m, int n, int k)
-{
-    return m >= 8 && m <= 32 && n >= 8 && n <= 32 && k >= 4 && k <= 64 &&
-        ((m | n) & 7) == 0 && k % 4 == 0 && m*n*k <= 4096;
-}
-
-static void cob_neon_tiny(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
-                          float *c, int ldc)
-{
-    for (int j = 0; j < n; j += 8) {
-        for (int i = 0; i < m; i += 8) {
-            float32x4_t sum[8][2];
-            for (int r = 0; r < 8; ++r)
-                for (int x = 0; x < 2; ++x) sum[r][x] = vdupq_n_f32(0.f);
-#pragma clang loop unroll(disable)
-            for (int p = 0; p < k; p += 4) {
-                float32x4_t left[8];
-                for (int r = 0; r < 8; ++r) left[r] = vld1q_f32(a + (size_t)(i + r) * lda + p);
-#pragma clang loop unroll(full)
-                for (int t = 0; t < 4; ++t) {
-                    const float *rhs = b + (size_t)(p + t) * ldb + j;
-                    for (int x = 0; x < 2; ++x) {
-                        float32x4_t right = vld1q_f32(rhs + x * 4);
-                        for (int r = 0; r < 8; ++r)
-                            sum[r][x] = vfmaq_n_f32(sum[r][x], right, left[r][t]);
-                    }
-                }
-            }
-            for (int r = 0; r < 8; ++r)
-                for (int x = 0; x < 2; ++x)
-                    vst1q_f32(c + (size_t)(i + r) * ldc + j + 4 * x, sum[r][x]);
-        }
-    }
-}
+#include "cob_neon_tiny.inc"
 
 static int cob_sme_compact_candidate(int m, int n, int k)
 {
@@ -4478,7 +4480,12 @@ static int cob_sme_compact_candidate(int m, int n, int k)
    store its live rows and columns directly. */
 static int cob_sme_ragged_output(int m, int n, int k)
 {
-    return m >= 1536 && n >= 1536 && k >= 1536 && ((m | n) & 31);
+    if (!((m | n) & 31) || m < 1536 || n < 1536 || k < 1536) return 0;
+    /* On large problems a single fused level amortizes predicated
+       packing and the final row, column and rank-one update. */
+    const double areas = (double)m*n + (double)m*k + (double)n*k;
+    return m < 4096 || n < 4096 || k < 4096 || m > 16384 || n > 16384 ||
+        k > 32768 || 3.0*m*n*k < 6144*areas;
 }
 
 /* Let the streaming kernel choose one or two levels. It accepts
@@ -4581,6 +4588,7 @@ const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const f
 #endif
     if (n == 1) return "matrix_vector";
     if (cob_neon_tiny_shape(m, n, k)) return "neon_tiny";
+    if (cob_sme_column_dots(m, n, k, n, n)) return "sme_column_dots";
 #if defined(COB_ENABLE_APPLE_MEDIUM_WIDE) && COB_ENABLE_APPLE_MEDIUM_WIDE
     if (m >= 24 && m <= 55 && n >= 1024 && n <= 4096 && k >= 96 && k <= 384)
         return "sme_medium_wide";
@@ -4598,7 +4606,7 @@ const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const f
 #endif
 #if COB_SGEMM_STRASSEN1
     if (!cob_sme_ragged_output(m, n, k) && cob_sme_fused_shape(m, n, k, k, n))
-        return cob_sme_two_levels(m, n, k - k % 2) ? "sme_strassen2" : "sme_strassen1";
+        return cob_sme_two_levels(m - m % 2, n - n % 2, k - k % 2) ? "sme_strassen2" : "sme_strassen1";
 #endif
     switch (cob_sme_classical_plan(m, n, k, n, 2048)) {
     case COB_SME_RESIDENT: return "sme_resident_b";

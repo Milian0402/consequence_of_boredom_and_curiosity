@@ -194,7 +194,7 @@ $(error COB_ENABLE_X86_STREAM_B must be ON or OFF)
 endif
 
 COB_AUX_OBJS = $(STREAM_B_OBJS) $(HK_RAGGED_OBJ)
-NATIVE_KERNEL_HEADERS := src/cob_sme_plan.h src/cob_stream_b_dispatch.inc src/cob_cblas_leaf.inc src/cob_openblas_winograd.inc src/cob_hk15.inc src/cob_hk15_ragged.h third_party/fast-matmul/hk233.inc src/cob_n2_small.inc src/cob_blocked_leaf.inc src/cob_x86_cache_edge.inc src/cob_short_axes.inc src/cob_fused_strassen.inc src/cob_small_x86.inc src/cob_few_row_panel.inc
+NATIVE_KERNEL_HEADERS := src/cob_sme_plan.h src/cob_neon_tiny.inc src/cob_stream_b_dispatch.inc src/cob_cblas_leaf.inc src/cob_openblas_winograd.inc src/cob_hk15.inc src/cob_hk15_ragged.h third_party/fast-matmul/hk233.inc src/cob_n2_small.inc src/cob_blocked_leaf.inc src/cob_x86_cache_edge.inc src/cob_short_axes.inc src/cob_fused_strassen.inc src/cob_small_x86.inc src/cob_few_row_panel.inc
 LIB_OBJ := $(BUILD_DIR)/gemm.o
 TEST_BIN := $(BUILD_DIR)/cob_gemm_test
 STRASSEN_TEST_OBJ := $(BUILD_DIR)/gemm_strassen_test.o
@@ -236,7 +236,7 @@ endef
 $(foreach target,$(SME_OUTPUTS),$(eval $(call cob_track_sme_config,$(target))))
 save_sme_config = @printf '%s\n' '$(SME_CONFIG)' > "$@.sme-config"
 
-$(BUILD_DIR)/strassen_sme_leaf.o: $(SME_SRC) src/cob_sme_plan.h src/cob_sme_pipeline.inc src/cob_sme_strassen.inc src/cob_sme_wide.inc | $(BUILD_DIR)
+$(BUILD_DIR)/strassen_sme_leaf.o: $(SME_SRC) src/cob_sme_plan.h src/cob_sme_pipeline.inc src/cob_sme_dots.inc src/cob_sme_strassen.inc src/cob_sme_wide.inc | $(BUILD_DIR)
 	$(COB_SME_CC) $(CFLAGS) $(SME_FLAGS) $(APPLE_WIDE_DEFINE) -c $(SME_SRC) -o $@
 	$(save_sme_config)
 

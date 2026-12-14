@@ -38,11 +38,22 @@ python3 tools/apple-pairs/first.py score build/first-results
 
 A separate [accuracy check](rounding.py) repeats a row and a column over a full product. All outputs have a common reference. Each reference multiplication is exact in binary64 and Python's `math.fsum` sums the terms. The minimum and maximum cover every output element. It tests short sums close to a rounding boundary, inputs with little overlap in their nonzero terms, and alternating bands of different signs and magnitudes. NumPy supplies storage and repeatable FP32 inputs.
 
-[The allocation check](fault.c) injects failures at specific workspace requests. It includes a multiply that has already written a partial result. The public function must recompute the full output, preserve stride padding and meet the same absolute-error limit. The fault test builds from source and needs an Apple processor with SME2.1.
+[The allocation check](fault.c) injects failures at specific workspace requests. It includes a multiply that has already written a partial result and three compact products whose column packing buffer is unavailable. The public function must recompute the full output, preserve stride padding and meet the same absolute-error limit. The fault test builds from source and needs an Apple processor with SME2.1.
 
 ```sh
 python3 tools/apple-pairs/rounding.py build/followup --earlier build/initial > build/rounding.csv
 bash tools/apple-pairs/fault.sh . build/test-fault
+```
+
+[Additional narrow cases](patterns.py) include pulses, short nonzero prefixes, isolated entries and nearly constant columns on either side of partial-sum boundaries. [Masked cases](isolated.py) also check that the other entries stay zero within the error limit. Each row describes a product. Some controls are repeated. The optional `--corrected` argument adds the revision from the first rounding correction to the comparison. Run from the repository root with a fresh `build/corrected` directory.
+
+```sh
+mkdir -p build/corrected
+git archive eb6be26 | tar -x -C build/corrected
+make -C build/corrected COB_STRASSEN_SME=ON all
+cc -dynamiclib build/corrected/build/gemm.o build/corrected/build/strassen_sme_leaf.o -o build/corrected.dylib
+python3 tools/apple-pairs/patterns.py build/followup --earlier build/initial \
+    --corrected build/corrected.dylib > build/patterns.csv
 ```
 
 [Compact guard pages](bounds.c) check for reads and writes past an array boundary. Each case is placed once at the beginning and once at the end of writable memory. All operands have compact row strides. The caller runs on a 64 KiB stack.
@@ -51,3 +62,17 @@ bash tools/apple-pairs/fault.sh . build/test-fault
 cc -std=c11 -O3 -D_DARWIN_C_SOURCE -Iinclude tools/apple-pairs/bounds.c build/followup/cob.dylib -o build/bounds
 (cd build/followup && ../bounds)
 ```
+
+## Instruction throughput
+
+Two separate microbenchmarks put the arithmetic rates in context. The first repeats four 16 × 16 FP32 outer products using registers alone or rereading two packed panels. The second runs three forms of FP32 vector multiply-add into ZA, either reusing registers or loading the left operand from a small hot buffer. Neither measures the public API or counts toward a ranking. The programs need the 16-lane streaming vector length used by the Apple kernels.
+
+```sh
+for test in throughput lanes; do
+    cc -std=c11 -O3 -mcpu=apple-m4 -march=armv8.7-a+sme+sme2 -D_DARWIN_C_SOURCE \
+       -Wall -Wextra -Wpedantic "tools/apple-pairs/$test.c" -o "build/$test"
+    "build/$test" > "build/$test.csv"
+done
+```
+
+Each test warms up, varies the order between iterations and checks every output. The CSV includes per-run process, caller and elapsed times. In `throughput.csv` the `panels` flag selects the load loop. In `lanes.csv`, `load` plays the same role and `form` selects four vectors (0), one shared vector (1) or an indexed lane (2). Each rate counts one multiply and one addition for each active lane or outer-product cell.
