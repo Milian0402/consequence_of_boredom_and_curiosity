@@ -509,10 +509,39 @@ COB_SME_INLINE void cob_sme_dots(int rows, int cols, int depth, const float *a, 
     cob_sme_finish_dots(rows * cols, c, 1, first);
 }
 
+/* The tile overwrites C with its current slab. Carry the running
+   total in pairs of FP64 vectors. Only scratch contains padding.
+   Up to 16 rows of 4 columns fit, including the final masked group. */
+COB_SME_INLINE void cob_sme_collect_dots(float *c, double *sum, int count, int first,
+                                         int last) __arm_streaming
+{
+    const svbool_t all = svptrue_b64();
+    for (int r = 0; r < count; r += 16) {
+        const svbool_t live = svwhilelt_b32_s32(r, count);
+        const svfloat32_t x = svld1_f32(live, c + r);
+        svfloat64_t even = cob_sme_widen(x, 0), odd = cob_sme_widen(x, 1);
+        if (!first) {
+            even = svadd_f64_x(all, even, svld1_f64(all, sum + r));
+            odd = svadd_f64_x(all, odd, svld1_f64(all, sum + r + 8));
+        }
+        if (last) {
+            svst1_f32(live, c + r, svtrn1_f32(svcvt_f32_f64_x(all, even),
+                                               svcvt_f32_f64_x(all, odd)));
+        } else {
+            svst1_f64(all, sum + r, even);
+            svst1_f64(all, sum + r + 8, odd);
+        }
+    }
+}
+
 COB_SME_INLINE void cob_sme_multi_columns(int m, int cols, int k, const float *a, int lda,
                                           const float *b, float *c, int kc,
                                           float *pack) __arm_streaming __arm_inout("za")
 {
+    _Alignas(64) double sum[16 * 4];
+    /* The compact dispatch budgets up to seven slabs in FP32.
+       It only requests more for products with at most 16 rows. */
+    const int widen = m <= 16 && k > 7 * kc;
     const int tile = cols == 2 ? 8 : 4;
     for (int t = 0; t < k;) {
         const int depth = k - t < kc ? k - t : kc;
@@ -553,10 +582,11 @@ COB_SME_INLINE void cob_sme_multi_columns(int m, int cols, int k, const float *a
         int i = 0;
         for (; m - i >= tile; i += tile)
             cob_sme_few_tile(cols, depth, a + (size_t)i * lda + t, lda, pack, kc,
-                             c + (size_t)i * cols, !t);
+                             c + (size_t)i * cols, !t || widen);
         if (i < m)
             cob_sme_dots(m - i, cols, depth, a + (size_t)i * lda + t, lda, pack, kc,
-                         c + (size_t)i * cols, !t);
+                         c + (size_t)i * cols, !t || widen);
+        if (widen) cob_sme_collect_dots(c, sum, m * cols, !t, t + depth == k);
         t += depth;
     }
 }

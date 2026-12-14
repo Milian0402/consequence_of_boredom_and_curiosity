@@ -416,9 +416,14 @@ static inline int cob_sme_over(const float *out, size_t count, float bound)
    ones, trade off an extra pass over B against shorter dot products.
    Each limit includes the cost of combining partial results in C.
    See tools/apple-pairs/chains.py for the unit-input bounds. */
-static inline int cob_sme_half_input(const float *b, size_t count)
+static inline int cob_sme_half_input(const float *b, size_t count, int columns)
 {
-    return vmaxvq_f32(vabsq_f32(vld1q_f32(b))) <= .5f && !cob_sme_over(b, count, 0x1.000002p-1f);
+    /* The next float above 1/2 lets both scans include the endpoint.
+       With more columns the streaming scan can amortize its setup. */
+    const float limit = 0x1.000002p-1f;
+    if (vmaxvq_f32(vabsq_f32(vld1q_f32(b))) > .5f) return 0;
+    return columns > 1 ? cob_sme_peak_below(b, 1, count, 0, limit)
+                       : !cob_sme_over(b, count, limit);
 }
 
 static int cob_sme_narrow_depth(int m, int n, int k, const float *b, int ldb, int ldc)
@@ -427,9 +432,18 @@ static int cob_sme_narrow_depth(int m, int n, int k, const float *b, int ldb, in
     if (k <= 2048) return 2048;
     if (k <= 3072 && m <= 128) return 1024;
     if (k <= 3584 && m <= 32) return 512;
-    if ((k <= 4096 || (m <= 16 && k <= 6144)) && cob_sme_half_input(b, (size_t)k * n))
-        return k <= 4096 ? 2048 : 1024;
-    return 0;
+    /* At most sixteen rows fit in the FP64 scratch space. For very
+       short slabs, only a few outputs repay the extra reductions. */
+    if (k > 12544 || (m > 16 && k > 4096)) return 0;
+    if (cob_sme_half_input(b, (size_t)k * n, n)) {
+        if (k <= 4096) return 2048;
+        if (k <= 6144) return 1024;
+        return k <= 9728 ? 512 : 256;
+    }
+    if (m > 16) return 0;
+    if (k <= 4608) return 512;
+    if (k <= 6144) return 256;
+    return k <= 7296 && (m <= 4 || n == 2) ? 128 : 0;
 }
 
 /* The last four partial sums per row are combined in FP64. For a
@@ -438,7 +452,7 @@ static int cob_sme_narrow_depth(int m, int n, int k, const float *b, int ldb, in
 static int cob_sme_column_group(int n, int k, const float *b, int ldb, int ldc)
 {
     if (!cob_sme_dot_column(n) || ldb != 1 || ldc != 1 || k < 4096 || k > 8192) return 0;
-    if (k == 4096 || cob_sme_half_input(b, k)) return 1024;
+    if (k == 4096 || cob_sme_half_input(b, k, 1)) return 1024;
     if (k <= 5632) return 512;
     return k <= 7936 ? 256 : 0;
 }

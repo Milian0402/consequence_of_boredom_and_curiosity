@@ -263,6 +263,9 @@ static void *boundaries(void *unused)
             check(i, n, 3072 + i);
             check(i, n, 4097 - i);
             check(i, n, 6145 - i);
+            check(i, n, 6144 + i);
+            check(i, n, 9728 + i);
+            check(i, n, 12528 + i);
         }
     }
     for (int d = 0; d < 64; ++d) check_fixed_edges(128 + d % 16, 128 + d, 512 + (d * 17) % 64);

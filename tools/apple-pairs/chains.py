@@ -59,6 +59,16 @@ def narrow_bound(depth, parts, scale):
     return (slabs + combine) / scale
 
 
+def wide_narrow_bound(depth, parts, scale):
+    """Two to four columns, with each FP32 slab added in binary64."""
+    # Add at most 'parts' exactly widened sums, then round the result
+    # once. Each intermediate magnitude is bounded by the term count.
+    terms = parts * depth
+    assert parts > 7
+    wide = Fraction(parts * terms, 1 << 53)
+    return (parts * bound(16, depth) + wide + error(terms)) / scale
+
+
 def column_bound(depth, parts, scale):
     """One column, with the final four vectors per slab added in binary64."""
     # Each input to the four-way fold is a binary32 number and widens
@@ -97,6 +107,8 @@ def main():
         print(f"{rows} rows, K <= {limit}, absolute error <= {float(total)!r}")
     for label, fn, cases in (
         ("Two to four columns", narrow_bound, ((1024, 3, 1), (512, 7, 1), (2048, 2, 2), (1024, 6, 2))),
+        ("Two to four columns with FP64 sum", wide_narrow_bound,
+         ((512, 9, 1), (256, 24, 1), (128, 57, 1), (512, 19, 2), (256, 49, 2))),
         ("One column", column_bound, ((1024, 4, 1), (512, 11, 1), (256, 31, 1), (1024, 8, 2))),
     ):
         for depth, parts, scale in cases:

@@ -26,6 +26,7 @@ enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC, NEAR_ONE, SEPARATE, S
                SPLIT_ROWS, PULSES, SIGNED_PULSES, PREFIX, COLUMN, BIASED, HALFWAY, HALF_VECTOR, LATE };
 
 enum { rows = 17, cols = 19, guard = 29 };
+static size_t cases_run;
 
 static float *matrix(size_t size)
 {
@@ -118,6 +119,7 @@ static float operand(enum fixture kind, int index, int p, int k, int right)
 
 static int check(int m, int n, int k, int pad, enum fixture kind)
 {
+    ++cases_run;
     const int lda = k + 3 * pad, ldb = n + 5 * pad, ldc = n + 7 * pad;
     const size_t na = (size_t)m * lda, nb = (size_t)k * ldb, nc = (size_t)m * ldc;
     float *a = matrix(na), *b = matrix(nb), *c = matrix(nc);
@@ -180,6 +182,7 @@ static int check(int m, int n, int k, int pad, enum fixture kind)
    Moving the large term to B11 also checks the public sparse fallback. */
 static int check_cancellation(void)
 {
+    ++cases_run;
     enum { n = 2560, h = n / 2, ld = n + 3 };
     const size_t size = (size_t)n * ld;
     float *a = matrix(size), *b = matrix(size), *c = matrix(size);
@@ -221,6 +224,7 @@ static int check_cancellation(void)
    of these dyadic fractions is exact over a 1024-term sum in FP32. */
 static int check_isolated_row(void)
 {
+    ++cases_run;
     enum { n = 256, k = 2048 };
     float *a = matrix(n * k), *b = matrix(k * n), *c = matrix(n * n);
     memset(a, 0, n * k * sizeof(float));
@@ -241,6 +245,7 @@ static int check_isolated_row(void)
    round thousands of times in the same direction. Check all four pairs. */
 static int check_outlier(int n, int k, int row, int col, int mode, int pad)
 {
+    ++cases_run;
     const int m = mode == 6 ? 1 : (mode == 5 ? 32 : 67);
     const int lda = k + pad, ldb = n + 3 * pad, ldc = n + 7 * pad;
     float *a = matrix(m * lda), *b = matrix(k * ldb), *c = matrix(m * ldc);
@@ -309,6 +314,7 @@ static int check_outlier(int n, int k, int row, int col, int mode, int pad)
    small decrements near one, and four repeating products. */
 static int check_periodic_column(int kind)
 {
+    ++cases_run;
     const int m = kind ? 16 : 1, n = kind ? 64 : 128, k = kind ? 16384 : 8191;
     const float step = 0x1p-17f;
     const float x[] = {-1.f, .5f, .875f, 1.f};
@@ -350,6 +356,7 @@ static int check_periodic_column(int kind)
    including the inactive lanes of the final vector. */
 static int check_signs(size_t n)
 {
+    ++cases_run;
     size_t stride = n + 3, padded = (n + 15) / 16 * 16;
     float *b = matrix(48 * stride);
     uint64_t *bits = malloc((padded + 2) * sizeof(*bits));
@@ -417,6 +424,7 @@ static float gram_within_value(int i, int p)
 
 static int check_gram(int m, int k, enum gram_case kind)
 {
+    ++cases_run;
     const int lda = k + 3, ldb = m + 5, ldc = m + 7;
     float *a = matrix(m * lda), *b = matrix(k * ldb), *c = matrix(m * ldc);
     uint32_t seed = 17;
@@ -476,6 +484,7 @@ static int check_gram(int m, int k, enum gram_case kind)
    and column patterns cover the last active lane of every panel. */
 static int check_fixed(int m, int n, int k, int group, int pad)
 {
+    ++cases_run;
     const int lda = k + pad, ldb = n + 3 * pad, ldc = n + 7 * pad;
     const float left = 0x1p-7f, right = 0x1p-6f;
     float *a = matrix(m * lda), *b = matrix(k * ldb), *c = matrix(m * ldc);
@@ -543,6 +552,7 @@ static float line_random(uint32_t *state)
 
 static int check_lines(int n, int k, int which)
 {
+    ++cases_run;
     const int lda = k + 1, ldb = n + 3, ldc = n + 5;
     float *a = matrix(n * lda), *b = matrix(k * ldb), *c = matrix(n * ldc);
     uint32_t state = 772733;
@@ -604,6 +614,7 @@ static int check_lines(int n, int k, int which)
    surrounding products do not share the same sign pattern. */
 static int check_windows(int gram)
 {
+    ++cases_run;
     enum { k = 8192, width = 128 };
     const int m = gram ? width : 33, n = gram ? width : 131;
     const int lda = k + 1, ldb = n + 1, ldc = n + 3;
@@ -640,6 +651,7 @@ static int check_windows(int gram)
    Reuse the same descriptors with both interfaces. */
 static int check_reuse(int m, int n, int k, int extra, int padding, int split)
 {
+    ++cases_run;
     const int height = m + extra, width = n + extra;
     const int lda = k + 3, ldb = width + 2, ldc = n + padding;
     const size_t na = (size_t)height * lda, nb = (size_t)k * ldb, nc = (size_t)m * ldc;
@@ -712,6 +724,7 @@ static int check_reuse(int m, int n, int k, int extra, int padding, int split)
    infinity by a masked zero would turn a valid infinite dot into NaN. */
 static int check_overlap(int k, int stride)
 {
+    ++cases_run;
     float a[9 * 7], b[2 * 7], c[9 * 2];
     for (int i = 0; i < 9; ++i) {
         for (int j = 0; j < k; ++j) a[i * k + j] = j == 3 ? INFINITY : 1.f;
@@ -735,6 +748,7 @@ static int check_overlap(int k, int stride)
    error for an entire group, even when the two banks alternate. */
 static int check_banks(int m, int n)
 {
+    ++cases_run;
     enum { k = 512 };
     float a[5 * k];
     float *b = malloc((size_t)k * n * sizeof(float)), *c = malloc((size_t)m * n * sizeof(float));
@@ -776,6 +790,7 @@ enum gap { NO_GAP, LONG_GAP, PERIODIC_GAPS };
 
 static int check_reciprocal(int m, int n, int k, int pad, enum gap gaps)
 {
+    ++cases_run;
     const int row = m - 1, col = n - 1;
     const int lda = k + pad, ldb = n + 2 * pad, ldc = n + 3 * pad;
     float *a = matrix((size_t)m * lda);
@@ -820,6 +835,7 @@ static int check_reciprocal(int m, int n, int k, int pad, enum gap gaps)
    interrupt a long run. Neither line has to be constant. */
 static int check_sign_gaps(int vary, int start, int end, int width)
 {
+    ++cases_run;
     enum { m = 32, n = 63, k = 752 };
     float *a = matrix(m * k), *b = matrix(k * n), *c = matrix(m * n);
     double target = 0.;
@@ -891,16 +907,19 @@ int main(void)
     /* Cross each split of the compact dot kernels, including the
        last full slab and its first incomplete successor. */
     const int short_dots[] = {301, 302, 1088, 1089, 2048, 2049, 3072, 3073, 3584, 3585, 4096,
-                              4097, 6144, 6145};
+                              4097, 4608, 4609, 6144, 6145, 7296, 7297, 9728, 9729, 12544, 12545};
     const size_t narrow = sizeof(short_dots) / sizeof(*short_dots);
     for (size_t t = 0; t < narrow; ++t) {
-        const int rows = 1 + (int)t;
+        const int rows = 1 + (int)(t % 16);
         for (int n = 2; n <= 4; ++n) {
             if (!check(rows, n, short_dots[t], 0, HALFWAY) ||
                 !check(17 - rows, n, short_dots[t], 0, HALF_VECTOR))
                 return EXIT_FAILURE;
         }
     }
+    if (!check(1, 4, 7296, 0, HALFWAY) || !check(4, 3, 7295, 0, HALFWAY) ||
+        !check(16, 4, 12544, 0, HALF_VECTOR))
+        return EXIT_FAILURE;
     const int long_dots[] = {4095, 4096, 4097, 5123, 5632, 5633, 7936, 7937, 8192, 8193};
     const size_t vectors = sizeof(long_dots) / sizeof(*long_dots);
     for (size_t t = 0; t < vectors; ++t) {
@@ -930,7 +949,6 @@ int main(void)
         !check_gram(131, 1031, GRAM_NEAR) || !check_gram(128, 2432, GRAM_LATE) ||
         !check_gram(128, 8192, GRAM_WITHIN))
         return EXIT_FAILURE;
-    size_t fixed = 0;
     for (int group = 2; group <= 4; group += 2) {
         const char *key = group == 4 ? "hw.optional.arm.SME_I8I32" : "hw.optional.arm.SME_I16I32";
         size = sizeof(sme);
@@ -938,7 +956,6 @@ int main(void)
         if (!check_fixed(129, 193, 1025, group, 1) || !check_fixed(128, 128, 1536, group, 0) ||
             !check_fixed(17, 19, 65536, group, 1))
             return EXIT_FAILURE;
-        fixed += 3;
     }
     if (!check(16, 64, 301, 0, HALFWAY) || !check(16, 64, 302, 0, HALFWAY) ||
         !check(17, 65, 319, 1, HALFWAY) || !check(33, 1, 448, 0, HALFWAY) ||
@@ -1168,8 +1185,6 @@ int main(void)
         !check(66, 130, 258, 1, FUSED) || !check(3110, 3150, 3090, 1, FUSED) ||
         !check(3104, 3168, 3459, 1, MIXED) || !check(3075, 3079, 3081, 1, MIXED))
         return EXIT_FAILURE;
-    printf("Apple pipeline passed %zu cases\n",
-           count * 2 + 126 + probes + fixed + sign_cases + 3 * reductions + 6 * narrow +
-               3 * vectors);
+    printf("Apple pipeline passed %zu cases\n", cases_run);
     return EXIT_SUCCESS;
 }
