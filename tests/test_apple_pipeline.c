@@ -960,6 +960,79 @@ static int check_sign_gaps(int vary, int start, int end, int width)
     return ok;
 }
 
+/* Make positive and negative banks nearly cancel in an unsampled
+   column. Leave gaps across the short run checks, including the
+   middle of the dot. A 512-term piece is part of a longer product. */
+static int check_alternating(int n, int k)
+{
+    ++cases_run;
+    enum { m = 2 };
+    float *a = matrix((size_t)m * k);
+    float *b = matrix((size_t)k * n);
+    float *c = matrix((size_t)m * n);
+    int active = 0;
+    double ref = 0.;
+    for (int p = 0; p < k; p += 4) {
+        if (p % 512 == 0) active = 0;
+        int skip = p < 32 || p >= k - 8;
+        for (int t = p; t < p + 4; ++t)
+            if (t >= 113 && (t - 113) % 241 < 8) skip = 1;
+        for (int q = 1; q <= 3; ++q)
+            if (p >= q * k / 4 - 4 && p < q * k / 4 + 8) skip = 1;
+        for (int t = p; t < p + 4; ++t) {
+            const float sign = t & 1 ? -1.f : 1.f;
+            const float x = skip ? 0.f : 1.f;
+            for (int i = 0; i < m; ++i) a[i * k + t] = x;
+            const float delta = active >= 64 && !(t & 1) ? 0x1p-18f : 0.f;
+            b[t * n] = x * (sign - delta);
+            for (int j = 1; j < n; ++j) b[t * n + j] = x * sign * (1 + t % 509) / 2048.f;
+            ref += (double)x * b[t * n];
+        }
+        active += !skip;
+    }
+    cob_sgemm_rowmajor(m, n, k, a, k, b, n, c, n);
+    const int ok = fabs(c[0] - ref) <= .002 && fabs(c[n] - ref) <= .002;
+    if (!ok) fprintf(stderr, "alternating %dx%dx%d, got %.10f, expected %.10f\n", m, n, k, c[0], ref);
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
+/* A large cancelling pair can lose the small increments between
+   banks. Alternating very large values can overflow separate sums. */
+static int check_scale(int m, int n, int k, int pad, int spike, int left)
+{
+    ++cases_run;
+    const int lda = k + pad, ldb = n + 2 * pad, ldc = n + 3 * pad;
+    float *a = matrix((size_t)m * lda);
+    float *b = matrix((size_t)k * ldb);
+    float *c = matrix((size_t)m * ldc);
+    for (int p = 0; p < k; ++p) {
+        float y = 1.f / 256;
+        if (spike < 0)
+            y = p & 1 ? -0x1p125f : 0x1p125f;
+        else if (p == spike || p == spike + 2)
+            y = p == spike ? 65536.f : -65536.f;
+        for (int i = 0; i < m; ++i) a[i * lda + p] = left ? y : 1.f;
+        for (int j = 0; j < n; ++j) b[p * ldb + j] = left ? 1.f : y;
+    }
+    cob_sgemm_rowmajor(m, n, k, a, lda, b, ldb, c, ldc);
+    const float ref = spike < 0 ? 0.f : (k - 2) / 256.f;
+    int ok = intact(a, (size_t)m * lda) && intact(b, (size_t)k * ldb) && intact(c, (size_t)m * ldc);
+    for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < n; ++j) ok &= c[i * ldc + j] == ref;
+        for (int j = n; j < ldc; ++j) ok &= isnan(c[i * ldc + j]);
+    }
+    if (!ok)
+        fprintf(stderr, "scale %dx%dx%d pad=%d spike=%d left=%d, got %.10f, expected %.10f\n",
+                m, n, k, pad, spike, left, c[0], ref);
+    free(a - guard);
+    free(b - guard);
+    free(c - guard);
+    return ok;
+}
+
 int main(void)
 {
     int sme = 0;
@@ -1012,6 +1085,34 @@ int main(void)
     for (size_t t = 0; t < reductions; ++t)
         for (int n = 2; n <= 4; ++n)
             if (!check(33 + (int)t, n, boundaries[t], 0, HALFWAY)) return EXIT_FAILURE;
+    for (int k = 3072; k <= 8192; k += 1024)
+        if (!check_alternating(17, k) || !check_alternating(33, k)) return EXIT_FAILURE;
+    /* The vector strip uses four banks. Vary all remainders and
+       cross each transition with compact and independent strides. */
+    const int strips[] = {408, 832, 1408, 1952, 3200};
+    for (size_t t = 0; t < sizeof(strips) / sizeof(*strips); ++t)
+        for (int extra = -1; extra <= 1; ++extra) {
+            const int k = strips[t] + extra;
+            if (!check(2, 17, k, 0, MIXED) || !check(3, 33, k, 1, HALF_ROW) ||
+                !check(4, 64, k, 0, HALFWAY) || !check(4, 47, k, 1, MIXED))
+                return EXIT_FAILURE;
+        }
+    for (int n = 16; n <= 65; ++n) {
+        if (!check(2, n, 1952 - n % 4, n % 2, MIXED) ||
+            !check(3, n, 3200 - n % 4, 1 - n % 2, MIXED) ||
+            !check(4, n, 3200 - n % 4, n % 2, HALF_ROW))
+            return EXIT_FAILURE;
+    }
+    for (int pad = 0; pad <= 1; ++pad) {
+        if (!check_scale(3, 33, 302, pad, 112, 1) || !check_scale(128, 64, 302, pad, 136, 0))
+            return EXIT_FAILURE;
+        for (int m = 1; m <= 4; ++m) {
+            if (!check_scale(m, m == 1 ? 5 : 33, 512, pad, 0, 0) ||
+                !check_scale(m, m <= 2 ? 17 : 48, 512, pad, 112, 0) ||
+                !check_scale(m, 64, 512, pad, -1, 0) || !check_scale(m, 63, 512, pad, 112, 1))
+                return EXIT_FAILURE;
+        }
+    }
     /* Stress the last slab on both sides of each cap. Include the
        odd and even banks and partial 64-column groups. */
     const int slabs[] = {512, 752, 768, 848, 928, 1184, 1408, 1536, 1600, 2048};

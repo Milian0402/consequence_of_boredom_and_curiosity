@@ -98,6 +98,21 @@ def row_budget():
     return Fraction(limit, 1 << 33)
 
 
+def strip_bound(terms, depth, scale):
+    """Four independent FMA chains per output of cob_sme_banked_rows."""
+    total = Fraction(0)
+    for p in range(0, terms, depth):
+        count = min(depth, terms - p)
+        # Each bank gets at most ceil(count/4) terms, including the
+        # scalar tail. Combine the two pairs, then merge with C.
+        span = (count + 3) // 4
+        total += 4 * sum(error(t) for t in range(1, span + 1))
+        total += 2 * error(2 * span) + error(4 * span)
+        if p:
+            total += error(p + count)
+    return total / scale
+
+
 def narrow_bound(depth, parts, scale):
     """One to four compact columns, with each slab rounded to binary32."""
     # The first slab overwrites C. Subsequent slabs add to C in order.
@@ -169,6 +184,14 @@ def main():
         if total > budget:
             raise ValueError(f"row slabs at K={terms} exceed the budget")
         print(f"Row slabs, K <= {terms}, depth {depth}, |A| <= {1 / scale:g}, "
+              f"absolute error <= {float(total)!r}")
+    # Costs are monotone in K at a fixed depth, also across the
+    # transition to a new slab. Check the endpoint of every range.
+    for terms, depth, scale in ((832, 512, 1), (1408, 256, 1), (1952, 128, 1), (3200, 128, 2)):
+        total = strip_bound(terms, depth, scale)
+        if total > budget:
+            raise ValueError(f"four banks at K={terms} exceed the budget")
+        print(f"Four banks, K <= {terms}, depth {depth}, |A| <= {1 / scale:g}, "
               f"absolute error <= {float(total)!r}")
     for rows, limit in ((64, 1088), (32, 1536), (16, 2048)):
         total = bound(rows, limit)

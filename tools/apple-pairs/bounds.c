@@ -358,6 +358,13 @@ static void *boundaries(void *unused)
         check(5 + i % 12, 65 + i, 193 + i);
         check(16 - i % 10, 129 + i, 768 + i);
     }
+    for (int n = 16; n <= 65; ++n) {
+        check(2, n, 409 + n % 4);
+        check(3, n, 832 + n % 4);
+        check(4, n, 1408 + n % 4);
+        check(2 + n % 3, n, 1952 - n % 4);
+        check(4 - n % 3, n, 3200 - n % 4);
+    }
     check(17, 512, 193);
     check(129, 1024, 768);
     check(64, 2048, 768);

@@ -333,6 +333,73 @@ __arm_locally_streaming __arm_new("za") static int cob_sme_narrow(size_t m, size
     return 1;
 }
 
+/* At most four rows fit with four independent sums per output.
+   Broadcast a group of four coefficients of A over up to 64 columns
+   of B. Give each coefficient its own bank, including in the tail. */
+COB_SME_INLINE void cob_sme_banked_rows(size_t m, size_t n, size_t k, const float *a, size_t lda,
+                                        const float *b, size_t ldb, float *c, size_t ldc,
+                                        size_t depth) __arm_streaming __arm_inout("za")
+{
+    const svbool_t all = svptrue_b32();
+    const svcount_t live = svwhilelt_c32_u64(0, n, 4);
+    for (size_t t = 0; t < k; t += depth) {
+        const size_t end = min_size(k, t + depth);
+        svzero_za();
+        size_t p = t;
+#pragma clang loop unroll(disable)
+        for (; p + 4 <= end; p += 4) {
+            const svfloat32_t x0 = svld1rq_f32(all, a + p);
+            const svfloat32_t x1 = m >= 2 ? svld1rq_f32(all, a + lda + p) : x0;
+            const svfloat32_t x2 = m >= 3 ? svld1rq_f32(all, a + 2 * lda + p) : x0;
+            const svfloat32_t x3 = m >= 4 ? svld1rq_f32(all, a + 3 * lda + p) : x0;
+#define COB_SME_BANK(q)                                                                            \
+    do {                                                                                           \
+        const svfloat32x4_t y = svld1_f32_x4(live, b + (p + q) * ldb);                             \
+        svmla_lane_za32_f32_vg1x4(q, y, x0, q);                                                    \
+        if (m >= 2) svmla_lane_za32_f32_vg1x4(4 + q, y, x1, q);                                    \
+        if (m >= 3) svmla_lane_za32_f32_vg1x4(8 + q, y, x2, q);                                    \
+        if (m >= 4) svmla_lane_za32_f32_vg1x4(12 + q, y, x3, q);                                   \
+    } while (0)
+            COB_SME_BANK(0);
+            COB_SME_BANK(1);
+            COB_SME_BANK(2);
+            COB_SME_BANK(3);
+#undef COB_SME_BANK
+        }
+        for (size_t u = p; u < end; ++u) {
+            const svfloat32x4_t y = svld1_f32_x4(live, b + u * ldb);
+            for (size_t i = 0; i < m; ++i)
+                svmla_single_za32_f32_vg1x4(4 * i + u - p, y, svdup_n_f32(a[i * lda + u]));
+        }
+        for (size_t i = 0; i < m; ++i) {
+            const uint32_t first = 4 * i;
+            svadd_za32_f32_vg1x4(first, svread_za32_f32_vg1x4(first + 2));
+            svadd_za32_f32_vg1x4(first + 1, svread_za32_f32_vg1x4(first + 3));
+        }
+        for (size_t i = 0; i < m; ++i) {
+            const uint32_t first = 4 * i;
+            float *out = c + i * ldc;
+            svadd_za32_f32_vg1x4(first, svread_za32_f32_vg1x4(first + 1));
+            if (t) svadd_za32_f32_vg1x4(first, svld1_f32_x4(live, out));
+            svst1_f32_x4(live, out, svread_za32_f32_vg1x4(first));
+        }
+    }
+}
+
+__attribute__((visibility("hidden"))) __arm_locally_streaming __arm_new("za") int
+cob_sme_vector_strip(size_t m, size_t n, size_t k, const float *a, size_t lda, const float *b,
+                     size_t ldb, float *c, size_t ldc, size_t depth)
+{
+    if (svcntsw() != 16) return 0;
+    if (m == 2)
+        cob_sme_banked_rows(2, n, k, a, lda, b, ldb, c, ldc, depth);
+    else if (m == 3)
+        cob_sme_banked_rows(3, n, k, a, lda, b, ldb, c, ldc, depth);
+    else
+        cob_sme_banked_rows(4, n, k, a, lda, b, ldb, c, ldc, depth);
+    return 1;
+}
+
 /* The last strip of a wider product can reuse its packed A. Split
    the depth across ZA tiles rather than spending all four on columns
    that would be discarded at the store. */

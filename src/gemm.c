@@ -4178,6 +4178,8 @@ static int cob_sgemm_rowmajor_padded(
 #endif
 
 #if defined(COB_USE_SKINNY_GEMM) && defined(COB_USE_SME_FEW_ROWS)
+extern int cob_sme_vector_strip(size_t m, size_t n, size_t k, const float *a, size_t lda,
+                                const float *b, size_t ldb, float *c, size_t ldc, size_t depth);
 extern int cob_sme_few_wide(int m, int n, int k, const float *a, int lda, const float *b, int ldb,
                             float *c, int ldc, int depth);
 extern int cob_sgemm_sme_few_rows(int m, int n, int k, const float* a, int lda,
@@ -4295,6 +4297,15 @@ enum cob_dot_pattern {
     COB_DOTS_PENDING
 };
 
+/* An unsampled line can make even and odd partial sums large
+   with opposite signs. With 64 samples, use the wide sum if one
+   operand alone shows twice the usual repeat count and an RMS
+   magnitude of at least one half. */
+static inline int cob_heavy_repeats(int repeats, double norm)
+{
+    return repeats >= 24 && norm >= 16.;
+}
+
 /* On small vector products specializing the fixed sampling dimensions
    saves a substantial part of the call. */
 #if defined(__GNUC__) || defined(__clang__)
@@ -4376,6 +4387,8 @@ static inline enum cob_dot_pattern cob_sample_dots(int m, int n, int k,
                 }
             }
         }
+        if (check_depth && depths == 64 && cob_heavy_repeats(repeats_a, norm_a))
+            return COB_DOTS_PARALLEL;
         /* A short active prefix may dominate the entire product. The
            squared L1/L2 ratio estimates how many samples carry weight. */
         sparse_rows += norm_a == 0. || (check_depth && depths == 64 &&
@@ -4411,9 +4424,12 @@ static inline enum cob_dot_pattern cob_sample_dots(int m, int n, int k,
        rows and columns. Use the same wider sums on either orientation. */
     if (check_depth) {
         int sparse_cols = 0;
-        for (int j = 0; j < cols; ++j)
+        for (int j = 0; j < cols; ++j) {
+            if (depths == 64 && cob_heavy_repeats(repeats_b[j], norm_b[j]))
+                return COB_DOTS_PARALLEL;
             sparse_cols += norm_b[j] == 0. || (depths == 64 &&
                 abs_b[j]*abs_b[j] <= 0.20*depths*norm_b[j]);
+        }
         if (sparse_rows * 2 >= rows || sparse_cols * 2 >= cols) return COB_DOTS_SPARSE;
     }
     if (inspect && biased*8 >= rows*cols) return COB_DOTS_COHERENT;
@@ -4603,7 +4619,8 @@ const char *cob_apple_one_shot_hint(int m, int n, int k, const float *a, const f
     }
     if (cob_sme_column_dots(m, n, k, n, n)) return "sme_column_dots";
 #if defined(COB_USE_SKINNY_GEMM) && defined(COB_USE_SME_FEW_ROWS)
-    if (m <= COB_SKINNY_GEMM_MAX_ROWS) return "sme_few_rows";
+    if (m <= COB_SKINNY_GEMM_MAX_ROWS)
+        return cob_sme_strip_depth(m, n, k, a, k) ? "sme_vector_strip" : "sme_few_rows";
 #endif
 #if COB_SGEMM_STRASSEN1
     if (!cob_sme_ragged_output(m, n, k) && cob_sme_fused_shape(m, n, k, k, n))
@@ -4713,6 +4730,8 @@ static void cob_sgemm_ordinary(
         !cob_f32_ranges_overlap(c, (size_t)(m - 1) * ldc + n, a, (size_t)(m - 1) * lda + k) &&
         !cob_f32_ranges_overlap(c, (size_t)(m - 1) * ldc + n, b, (size_t)(k - 1) * ldb + n)) {
 #if defined(COB_USE_SME_FEW_ROWS)
+        const int strip = cob_sme_strip_depth(m, n, k, a, lda);
+        if (strip && cob_sme_vector_strip(m, n, k, a, lda, b, ldb, c, ldc, strip)) return;
         if (cob_sgemm_sme_few_rows(m, n, k, a, lda, b, ldb, c, ldc)) {
             return;
         }

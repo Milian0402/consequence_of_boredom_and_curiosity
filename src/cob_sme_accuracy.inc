@@ -63,9 +63,11 @@ static enum cob_dot_pattern cob_sme_sample_vector(size_t n, size_t k, const floa
             }
         }
     }
+    if (cob_heavy_repeats(repeats_a, aa)) return COB_DOTS_PARALLEL;
     int aligned = 0, hits = 0, parallel = 0, biased = 0, disjoint = 0, sparse = 0;
     for (int q = 0; q < groups; ++q) {
         for (int d = 0; d < 4; ++d) {
+            if (cob_heavy_repeats(repeats_b[q][d], bb[q][d])) return COB_DOTS_PARALLEL;
             const float sq = dot[q][d] * dot[q][d], norms = aa * bb[q][d];
             const float l1 = abs_b[q][d] * abs_b[q][d];
             const int uniform =
@@ -473,6 +475,22 @@ static int cob_sme_certify_rows(int m, int k, const float *a, int lda, int depth
     return depth;
 }
 
+/* Only for complete products after the pattern checks. For two
+   rows, vector multiply-adds pay off from the second band of B.
+   Three or four rows need at least three bands. Each limit includes
+   the cost of combining the four banks and all slabs in chains.py. */
+static int cob_sme_strip_depth(int m, int n, int k, const float *a, int lda)
+{
+    if (m < 2 || m > 4 || n <= (m == 2 ? 16 : 32) || n > 64 || k <= 408 || k > 3200) return 0;
+    if (k > 1952) {
+        /* Reject a large coefficient before paying for the full check.
+           Only a scan of all active elements can qualify the product. */
+        const float bound = 0x1.000002p-1f;
+        if (cob_sme_over(a, 16, bound) || !cob_sme_peak_below(a, m, k, lda, bound)) return 0;
+    }
+    return k <= 832 ? 512 : k <= 1408 ? 256 : 128;
+}
+
 /* For wide products a short slab can cost less than the tests for
    correlated inputs. With |A|, |B| <= 1, each cap bounds the sum of
    all FMA and combination errors. See tools/apple-pairs/chains.py. */
@@ -621,6 +639,16 @@ static int cob_sme_risky_pairs(int m, int n, int k, const float *a, int lda, con
     return cob_sme_quarter_pair(m, n, k, a, lda, b, ldb);
 }
 
+/* Four equal magnitudes can be the start of a constant run with
+   cancelling outliers later in the dot. Leave the regular pattern
+   checks in place for that case, even if the run starts small. */
+static inline int cob_sme_small_prefix(const float *row)
+{
+    const float32x4_t first = vabsq_f32(vld1q_f32(row));
+    const float peak = vmaxvq_f32(first);
+    return peak <= .5f && peak != vminvq_f32(first);
+}
+
 /* Check the cheaper side first. A sign run by itself only needs shorter
    reductions. Low variation in either operand calls for wider sums if
    the other side is also suspect or the sampled dots are correlated. */
@@ -637,7 +665,7 @@ static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const flo
         const size_t length =
             k < 354 ? 16 * (1 + (k - COB_SME_DOT_SCAN) / 7) : 128 + 16 * ((k - 354) / 6);
         if ((size_t)n > 2 * (size_t)m || (m >= 32 && n > m && k >= 358)) {
-            if (vmaxvq_f32(vabsq_f32(vld1q_f32(a))) <= .5f) {
+            if (cob_sme_small_prefix(a)) {
                 if (m >= 32 && k >= 358) {
                     if (cob_sme_peak_below(a, m, length, lda, bound)) return COB_DOTS_MIXED;
                 } else {
@@ -647,7 +675,7 @@ static enum cob_dot_pattern cob_sme_input_pattern(int m, int n, int k, const flo
                     if (i == m) return COB_DOTS_MIXED;
                 }
             }
-        } else if (m >= 64 && n >= 64 && ldb == n && vmaxvq_f32(vabsq_f32(vld1q_f32(b))) <= .5f &&
+        } else if (m >= 64 && n >= 64 && ldb == n && cob_sme_small_prefix(b) &&
                    cob_sme_peak_below(b, 1, length * n, 0, bound)) {
             return COB_DOTS_MIXED;
         }
