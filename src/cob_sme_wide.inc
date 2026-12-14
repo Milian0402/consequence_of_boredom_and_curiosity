@@ -246,30 +246,32 @@ cob_sme_peak_below(const float *out, size_t rows, size_t width, size_t stride, f
 }
 
 /* Evaluate the same magnitude count as cob_sme_row_mass. Inactive
-   lanes are zero, so they cannot reach a positive cutoff. */
+   lanes are zero, so they cannot reach a positive cutoff. Each
+   integer counter receives at most 224 increments. */
 __attribute__((visibility("hidden"))) __arm_locally_streaming int
 cob_sme_column_mass(const float *b, size_t ldb, size_t n, size_t width, float cutoff,
                     unsigned required)
 {
     if (svcntsw() != 16) return 1;
     const svbool_t lane = svptrue_b32();
-    const svfloat32_t zero = svdup_f32(0.f), clip = svdup_f32(cutoff);
-    svfloat32_t high = zero;
+    const svuint32_t zero = svdup_u32(0);
+    const svfloat32_t clip = svdup_f32(cutoff);
+    svuint32_t high = zero;
     for (size_t j = 0; j < n; j += 64) {
-        svfloat32_t a = zero, x = zero, y = zero, z = zero;
+        svuint32_t a = zero, x = zero, y = zero, z = zero;
         const svcount_t live = svwhilelt_c32_u64(j, n, 4);
 #pragma clang loop unroll_count(4)
         for (size_t p = 0; p < width; ++p) {
             const svfloat32x4_t v = svld1_f32_x4(live, b + p * ldb + j);
-            a = svadd_n_f32_m(svacge_f32(lane, svget4_f32(v, 0), clip), a, 1.f);
-            x = svadd_n_f32_m(svacge_f32(lane, svget4_f32(v, 1), clip), x, 1.f);
-            y = svadd_n_f32_m(svacge_f32(lane, svget4_f32(v, 2), clip), y, 1.f);
-            z = svadd_n_f32_m(svacge_f32(lane, svget4_f32(v, 3), clip), z, 1.f);
+            a = svadd_n_u32_m(svacge_f32(lane, svget4_f32(v, 0), clip), a, 1);
+            x = svadd_n_u32_m(svacge_f32(lane, svget4_f32(v, 1), clip), x, 1);
+            y = svadd_n_u32_m(svacge_f32(lane, svget4_f32(v, 2), clip), y, 1);
+            z = svadd_n_u32_m(svacge_f32(lane, svget4_f32(v, 3), clip), z, 1);
         }
-        const svfloat32_t ab = svmax_f32_x(lane, a, x), cd = svmax_f32_x(lane, y, z);
-        high = svmax_f32_x(lane, high, svmax_f32_x(lane, ab, cd));
+        const svuint32_t ab = svmax_u32_x(lane, a, x), cd = svmax_u32_x(lane, y, z);
+        high = svmax_u32_x(lane, high, svmax_u32_x(lane, ab, cd));
     }
-    return svmaxv_f32(lane, high) >= required;
+    return svmaxv_u32(lane, high) >= required;
 }
 
 /* Collect the same four groups of twelve signs as cob_sign_row_bits.

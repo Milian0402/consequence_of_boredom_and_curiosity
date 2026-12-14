@@ -20,6 +20,7 @@ extern int cob_sme_gram(size_t, size_t, const float *, size_t, const float *, si
                         size_t, double *);
 
 extern int cob_sme_column_signs(const float *, size_t, size_t, uint64_t *);
+extern int cob_sme_column_mass(const float *, size_t, size_t, size_t, float, unsigned);
 extern int cob_sme_window_signs(const float *, size_t, size_t, uint32_t *);
 
 enum fixture { MIXED, POSITIVE, PARALLEL, FUSED, PERIODIC, NEAR_ONE, SEPARATE, SWAPPED, BANDS,
@@ -349,6 +350,27 @@ static int check_periodic_column(int kind)
     free(a - guard);
     free(b - guard);
     free(c - guard);
+    return ok;
+}
+
+/* Only the last column reaches the cutoff. Padded lanes would
+   cause a false positive if an incomplete vector read the next row. */
+static int check_mass(size_t n)
+{
+    ++cases_run;
+    const size_t stride = n + 3;
+    float *b = matrix(64 * stride);
+    const float below = nextafterf(.5f, 0.f);
+    for (size_t p = 0; p < 64; ++p) {
+        float *row = b + p * stride;
+        for (size_t j = 0; j < stride; ++j) row[j] = j < n ? below : 1.f;
+        if (p < 47) row[n - 1] = p % 2 ? .5f : -.5f;
+    }
+    int ok = !cob_sme_column_mass(b, stride, n, 64, .5f, 48);
+    b[63 * stride + n - 1] = -.5f;
+    ok = ok && cob_sme_column_mass(b, stride, n, 64, .5f, 48) && intact(b, 64 * stride);
+    if (!ok) fprintf(stderr, "Magnitude count mismatch at width %zu\n", n);
+    free(b - guard);
     return ok;
 }
 
@@ -904,6 +926,12 @@ int main(void)
     for (size_t t = 0; t < reductions; ++t)
         for (int n = 2; n <= 4; ++n)
             if (!check(33 + (int)t, n, boundaries[t], 0, HALFWAY)) return EXIT_FAILURE;
+    /* Direct reads of compact B around the panel capacity limits. */
+    if (!check(17, 512, 193, 0, MIXED) || !check(170, 512, 768, 0, MIXED) ||
+        !check(171, 512, 768, 0, MIXED) || !check(256, 1024, 767, 0, MIXED) ||
+        !check(64, 2048, 768, 0, MIXED) || !check(65, 2048, 768, 0, MIXED) ||
+        !check(129, 1536, 682, 0, MIXED) || !check(129, 1536, 683, 0, MIXED))
+        return EXIT_FAILURE;
     /* Cross each split of the compact dot kernels, including the
        last full slab and its first incomplete successor. */
     const int short_dots[] = {301, 302, 1088, 1089, 2048, 2049, 3072, 3073, 3584, 3585, 4096,
@@ -944,10 +972,10 @@ int main(void)
     }
     for (int k = 5; k <= 7; ++k)
         if (!check_overlap(k, 1) || !check_overlap(k, 2)) return EXIT_FAILURE;
-    const size_t widths[] = {1, 7, 15, 16, 17, 127, 513, 1023, 1024};
+    const size_t widths[] = {1, 7, 15, 16, 17, 63, 64, 65, 127, 513, 1023, 1024};
     const size_t sign_cases = sizeof(widths) / sizeof(*widths);
     for (size_t i = 0; i < sign_cases; ++i)
-        if (!check_signs(widths[i])) return EXIT_FAILURE;
+        if (!check_signs(widths[i]) || !check_mass(widths[i])) return EXIT_FAILURE;
     if (!check_reuse(16, 23, 17, 0, 0, 0) || !check_reuse(31, 32, 33, 5, 1, 0) ||
         !check_reuse(32, 31, 32, 31, 1, 0) || !check_reuse(37, 124, 150, 6, 7, 0) ||
         !check_reuse(65, 67, 4095, 17, 7, 0) || !check_reuse(127, 131, 4096, 1, 0, 0) ||

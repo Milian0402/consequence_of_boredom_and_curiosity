@@ -91,6 +91,12 @@ static inline enum cob_sme_plan cob_sme_classical_plan(int m, int n, int k, int 
         return COB_SME_RESIDENT;
     if (m >= 17 && n < 64) return COB_SME_NARROW;
     if (cob_sme_tall_panel(m, n, k)) return COB_SME_RESIDENT;
+    /* A shallow, wide B can stay in cache for several short row
+       panels, even with strides that are multiples of 512 floats.
+       Limit the direct path to 4 MiB of B, or 6 MiB for four tiles. */
+    if (m >= 17 && m <= 256 && n > 3 * m && n <= 2048 && n == ldb && !(n % 512) &&
+        k > 192 && k <= 768 && (size_t)n * k <= (size_t)(m <= 64 ? 1536 : 1024) * 1024)
+        return COB_SME_DIRECT;
     if (cob_sme_mid_panel(m, n, k)) return COB_SME_COLUMNS;
     /* The direct transpose holds 768 depth elements. For a wider
        output the second pass over C costs more than packing B once. */
