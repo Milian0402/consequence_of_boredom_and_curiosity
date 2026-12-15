@@ -2,6 +2,23 @@
 
 COB chooses a kernel on each public call using the matrix dimensions, leading dimensions, build options and CPU features. The Apple one-shot path also samples long dot products to choose a reduction strategy. The one-shot call includes temporary packing and workspace. The packed APIs let the caller keep a packed B, or both packed operands, across calls. [Public interface](../include/cob_gemm.h)
 
+[Reuse inputs](#reusing-inputs) · [Build options](#configuring-a-build) · [Dispatch order](#dispatch-order) · [Native kernels](#native-kernels) · [Strassen](#strassen-and-winograd) · [Hopcroft–Kerr](#hopcroftkerr)
+
+## Reusing inputs
+
+When B stays fixed, pack it once. Call the packed multiply for each A, then free B after the last use. Pass an empty descriptor to the packer. Repacking a live descriptor loses its allocation.
+
+```c
+cob_packed_b_f32 packed_b = {0};
+if (cob_sgemm_pack_b(&packed_b, k, n, b, ldb) == 0) {
+    /* Repeat this call with other A and C buffers while B stays fixed. */
+    cob_sgemm_rowmajor_packed_b(m, n, k, a, lda, &packed_b, c, ldc);
+    cob_sgemm_free_packed_b(&packed_b);
+}
+```
+
+Callers reusing both operands can use `cob_sgemm_pack_a` and `cob_sgemm_rowmajor_packed_ab`. Release each packed object with its matching free function. [Public C API](../include/cob_gemm.h)
+
 ## Configuring a build
 
 The options in the table below configure the FP32 library. Pass them to CMake as `-DNAME=VALUE` or to Make as `NAME=VALUE`. The following build uses sequential OpenBLAS for Strassen subproducts on Linux.
@@ -29,6 +46,25 @@ OPENBLAS_NUM_THREADS=1 ctest --test-dir build-openblas --output-on-failure
 | `COB_ENABLE_HK15_RAGGED` | `OFF` | Enable HK15 on the divisible interior and compute the remaining rows, columns and reduction terms separately. |
 
 An additional CMake-only option, `COB_BUILD_CHECKED_INT8=ON`, builds the separate `cob_checked_int8` shared library on Linux x86-64 and Arm64. Its C entry point checks each eligible product and takes a caller-supplied FP32 fallback. [Build, install and call the checked integer library](checked-int8.md)
+
+## Dispatch order
+
+Start near the end of [`src/gemm.c`](../src/gemm.c). The one-shot entry and the packed entries use separate routes.
+
+1. **One-shot entry.** In a default build, `cob_sgemm_rowmajor_base` compiles as `cob_sgemm_rowmajor`. With [HK15](../src/cob_hk15.inc) enabled, a wrapper tries the 15-product algorithm first.
+2. **Numerical checks.** On eligible Apple SME products the base function handles narrow outputs and checks for inputs that need a different reduction order. It can run the ordinary multiply first and recheck suspect results. See [dot sampling](../src/cob_dot_pattern.inc) and [accuracy checks](../src/cob_sme_accuracy.inc).
+3. **Ordinary multiply.** `cob_sgemm_ordinary` tries the enabled kernels in order. A successful route returns immediately. If none completes the product, `cob_sgemm_rowmajor_fallback` tries available native kernels, then packs B. If packing fails it uses the scalar reference.
+
+The packed B and packed A+B calls start at `cob_sgemm_rowmajor_packed_b` and `cob_sgemm_rowmajor_packed_ab`. They can use the [SME reuse kernel](../src/cob_sme_reuse.inc) or [AMX panels](../src/cob_amx_panels.inc) before the [packed fallback](../src/cob_packed_fallback.inc).
+
+| To inspect | Start here |
+|---|---|
+| Apple shape and stride decisions | [AMX dispatch](../src/cob_amx_dispatch.inc) · [Panel thresholds](../src/cob_apple_shapes.inc) |
+| Apple tile code | [AMX packing and tiles](../src/cob_amx_tiles.inc) · [SME panels](../src/cob_sme_panels.inc) · [Streaming pipeline](../src/cob_sme_pipeline.inc) |
+| Arm and x86 kernels | [NEON](../src/cob_neon_tiny.inc) · [AVX2 and AVX-512](../src/cob_x86_tiles.inc) · [Blocked panels](../src/cob_blocked_leaf.inc) |
+| Correctness and edge cases | [Public API tests](../tests/test_gemm.c) · [Apple pipeline tests](../tests/test_apple_pipeline.c) |
+
+The `.inc` files compile inside their parent source file. This keeps helper functions visible to the optimizer and lets the [paired benchmark](../tools/paired_ab_bench.sh) compile two copies of `gemm.c` with distinct symbol names. Keep each copy beside its own include files. The [SME leaf](../third_party/maxmulsk/strassen_leaf.c) compiles separately with its own target flags.
 
 ## Native kernels
 
