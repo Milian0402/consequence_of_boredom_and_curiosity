@@ -11,6 +11,20 @@ DATASET_DIR = ROOT / "hf" / "sgemm-benchmarks-dataset"
 SPACE_DIR = ROOT / "hf" / "sgemm-dashboard-space"
 DATA_DIR = DATASET_DIR / "data"
 TIMELINE_PATH = ROOT / "docs" / "optimization-timeline.md"
+# The original log interleaved May and July. Keep the published entry order
+# and source line numbers in the combined Markdown and CSV exports.
+TIMELINE_ARCHIVE = (
+    "2026-07-09.md",
+    "2026-05-28.md",
+    "2026-05-27.md",
+    "2026-05-26.md",
+    "2026-05-06-routing.md",
+    "2026-05-04-05.md",
+    "2026-05-05-skinny.md",
+    "2026-05-06-packing.md",
+    "2026-05-conclusion.md",
+    "2026-07-10-13.md",
+)
 ARTIFACT_DIR = Path(
     os.environ.get("COB_HF_ARTIFACT_DIR", ROOT / "hf" / "source-artifacts")
 ).expanduser()
@@ -724,7 +738,10 @@ def export_optimization_timeline():
         )
         return
 
+    history = TIMELINE_PATH.parent / "history"
     text = TIMELINE_PATH.read_text()
+    for name in TIMELINE_ARCHIVE:
+        text += "\n" + (history / name).read_text()
     (DATA_DIR / "optimization_timeline.md").write_text(text)
     rows = []
     current = None
@@ -829,8 +846,8 @@ def export_metadata():
         "fresh_paired_runs.csv": "Parsed fresh repeat-61 paired A/B logs for current-vs-head and Accelerate-vs-COB.",
         "validation_runs.csv": "Fresh correctness/test command results.",
         "research_attempts.csv": "Accepted, mixed, and rejected optimization attempts worth preserving.",
-        "optimization_timeline.csv": "Structured parse of docs/optimization-timeline.md with one row per dated entry.",
-        "optimization_timeline.md": "Raw optimization timeline markdown copied from the source repo.",
+        "optimization_timeline.csv": "Structured entries from the optimization timeline and its historical chapters.",
+        "optimization_timeline.md": "Combined Markdown from docs/optimization-timeline.md and docs/history/.",
         "mpgemm_comparison.csv": "MpGEMM FP32 row_sgemm calibration comparison when locally available.",
         "hardware_context.json": "Hardware context for the local benchmark machine.",
     }
