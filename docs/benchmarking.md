@@ -7,6 +7,8 @@ For the M5 Max comparison, follow the [single-thread reproduction guide](../tool
 
 The [initial run](audits/2026-12-13-apple/README.md) and [follow-up](audits/2026-12-13-apple/follow-up.md) have a shared offline verifier. The follow-up lists the exact revisions for a fresh build. The [paired and first-call controls](../tools/apple-pairs/README.md) change the timing conditions separately from the warm comparison.
 
+The warm one-shot score includes the work each implementation does inside the call. First calls and products with prepared inputs have separate results. GFLOP/s uses the classical operation count `2 × M × N × K` divided by elapsed seconds and by 10⁹, including for algorithms that perform fewer products.
+
 ## Basic benchmark
 
 ```sh

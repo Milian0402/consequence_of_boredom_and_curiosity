@@ -70,3 +70,11 @@ The integer route requires 129 ≤ K ≤ 4,096, finite integer values in [−128
 | −1 | Missing callback. The entry returned before computing the product. |
 
 The thread-local `exact_int8_checked_last_reason()` gives the reason for the most recent call on the current thread. A return of 2 or 3 means the callback already ran. Its output follows the chosen callback's ordinary FP32 numerical behavior. The benchmark used independently selected callbacks for its Linux comparisons. This example uses COB's installed default FP32 implementation. [Benchmarked source and protocol](../tools/world-rank/exact/s8/protocol.md)
+
+## Measured performance
+
+For a fresh pair of 3584 × 3584 matrices of bounded integers, the checked path took **138 ms on Intel** and **300 ms on Arm**. The fastest qualifying FP32 methods took **411 ms** and **1,447 ms**, respectively. The timings include checking the inputs, converting them, multiplying with sequential oneDNN and writing FP32 output. [Measured results and offline replay](audits/2026-11-26-certified-inputs/README.md)
+
+![Checked INT8 speed relative to the fastest tested FP32 method. On the 3584 square, Intel reached 2.98× and Arm reached 4.81×. On the strided rectangle, Intel reached 0.85× and Arm reached 4.01×.](figures/checked-int8-speed.svg)
+
+The Intel strided rectangle shows why shape matters. Input values also matter. When the last element of B was fractional, the check added 43% on Intel and 6.6% on Arm before the FP32 fallback finished the product. A dedicated bit-packed method led both CPUs on the binary handwriting images. [Competitors, fallback costs and application coverage](audits/2026-11-26-certified-inputs/README.md)
